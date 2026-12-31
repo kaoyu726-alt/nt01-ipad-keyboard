@@ -116,6 +116,7 @@ static NSString *TISStringProp(TISInputSourceRef src, CFStringRef key) {
 
 @protocol AppDelegateActions <NSObject>
 - (void)fireKey:(KKey *)k;
+- (void)lockShiftCaps;
 - (void)requestAccessibilityAndOpenSettings;
 - (void)refreshAutoVisibility;
 - (void)ensureAXObserverOnFrontmostApp;
@@ -236,6 +237,8 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
     NSTimer *_backspaceInitialTimer;
     NSTouch *_trackedTouch;
     NSTimeInterval _lastTouchTime;
+    NSTimer *_shiftLongPressTimer;
+    BOOL _shiftLongPressFired;
 }
 
 - (instancetype)initWithFrame:(NSRect)frameRect owner:(AppDelegate *)owner {
@@ -393,7 +396,7 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
     CGFloat rowsTotalH = b.size.height - bH - topPad - bottomPad;
     CGFloat rowH = (rowsTotalH - 3.0 * gap) / 4.0;
     CGFloat contentW = b.size.width - 2.0 * padX;
-    CGFloat unitPlusGap = contentW / 13.0;
+    CGFloat unitPlusGap = (contentW + gap) / 13.0;
 
     self.keyFont = [NSFont systemFontOfSize:MAX(14.0, MIN(28.0, rowH * 0.38)) weight:NSFontWeightRegular];
     self.smallFont = [NSFont systemFontOfSize:MAX(12.0, MIN(19.0, rowH * 0.28)) weight:NSFontWeightMedium];
@@ -652,8 +655,10 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
 - (void)stopRepeatTimers {
     [_backspaceInitialTimer invalidate];
     [_repeatTimer invalidate];
+    [_shiftLongPressTimer invalidate];
     _backspaceInitialTimer = nil;
     _repeatTimer = nil;
+    _shiftLongPressTimer = nil;
 }
 
 - (void)startBackspaceRepeatForKey:(KKey *)k {
@@ -691,6 +696,17 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
     self.backspaceCancelled = NO;
     [self setNeedsDisplay:YES];
 
+    if (k && k.kind == KKeyShift) {
+        [_shiftLongPressTimer invalidate];
+        _shiftLongPressFired = NO;
+        __weak KeyboardView *ws = self;
+        _shiftLongPressTimer = [NSTimer scheduledTimerWithTimeInterval:0.45 repeats:NO block:^(NSTimer *t) {
+            KeyboardView *ss = ws;
+            if (!ss || ss.pressedKey == nil || ss.pressedKey.kind != KKeyShift) return;
+            ss->_shiftLongPressFired = YES;
+            [ss.owner lockShiftCaps];
+        }];
+    }
     if (k) {
         if (k.kind == KKeyBackspace) {
             [self.owner fireKey:k];
@@ -717,6 +733,7 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
 }
 
 - (void)pointerEndedAt:(NSPoint)p cancelled:(BOOL)cancelled {
+    BOOL shiftLongFired = _shiftLongPressFired;
     [self stopRepeatTimers];
     KKey *downKey = self.pressedKey;
     KKey *targetKey = self.hoverKey;
@@ -728,6 +745,10 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
     if (cancelled || !downKey) return;
     if (downKey.kind == KKeyBackspace) {
         // Already fired on key-down (and repeated); nothing extra on release.
+        return;
+    }
+    if (downKey.kind == KKeyShift && shiftLongFired) {
+        _shiftLongPressFired = NO;
         return;
     }
     // Commit only if released on a valid key and not dragged completely outside that key.
@@ -1479,6 +1500,11 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
 }
 
 #pragma mark - Key Action Execution
+
+- (void)lockShiftCaps {
+    self.shiftMode = KShiftCaps;
+    self.keyView.shiftMode = self.shiftMode;
+}
 
 - (void)fireKey:(KKey *)k {
     if (!k) return;
