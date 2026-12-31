@@ -30,10 +30,12 @@ static CGFloat KeyAreaHeightForVisibleFrame(NSRect vf) {
 }
 
 static void TagSyntheticMouseEvent(CGEventRef ev) {
-    if (!ev) return;
-    CGEventSetIntegerValueField(ev, kCGEventSourceUserData, kNT01SyntheticEventTag);
-    CGEventSourceRef src = CGEventGetSource(ev);
+    if (ev) CGEventSetIntegerValueField(ev, kCGEventSourceUserData, kNT01SyntheticEventTag);
+}
+static CGEventSourceRef NewTaggedPrivateEventSource(void) {
+    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
     if (src) CGEventSourceSetUserData(src, kNT01SyntheticEventTag);
+    return src;
 }
 static NSString * const kSettingsPaneURL = @"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
 static const uint32_t kHotKeyIDValue = 0x4E54314B; // 'NT1K'
@@ -309,7 +311,7 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
 - (instancetype)initWithFrame:(NSRect)frameRect owner:(AppDelegate *)owner {
     self = [super initWithFrame:frameRect];
     if (self) {
-        _owner = owner;
+        _owner = (id<AppDelegateActions>)owner;
         _rows = [NSMutableArray array];
         _keyFont = [NSFont systemFontOfSize:23 weight:NSFontWeightRegular];
         _smallFont = [NSFont systemFontOfSize:16 weight:NSFontWeightMedium];
@@ -1199,7 +1201,7 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
 - (NSArray<NSTouch *> *)activeTouchesInTrackpadForEvent:(NSEvent *)event {
     if (!self.trackpadMode || NSIsEmptyRect(self.tpPadFrame)) return @[];
     NSTouchPhase mask = (NSTouchPhaseBegan | NSTouchPhaseMoved | NSTouchPhaseStationary);
-    NSArray<NSTouch *> *all = [event touchesMatchingPhase:mask inView:self];
+    NSSet<NSTouch *> *all = [event touchesMatchingPhase:mask inView:self];
     NSMutableArray<NSTouch *> *out = [NSMutableArray array];
     NSRect padHit = NSInsetRect(self.tpPadFrame, -12.0, -12.0);
     for (NSTouch *t in all) {
@@ -1466,7 +1468,7 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
     self.axTrusted = AXIsProcessTrusted();
     self.modePinned = [[NSUserDefaults standardUserDefaults] boolForKey:kDefaultsPinnedKey];
 
-    _eventSource = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    _eventSource = NewTaggedPrivateEventSource();
 
     NSRect vf = [self targetScreen].visibleFrame;
     CGFloat keyAreaH = KeyAreaHeightForVisibleFrame(vf);
@@ -1763,7 +1765,7 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
     self.lpTracking = NO;
     if (self.lpRightDownPosted) {
         CGPoint p = [self currentQuartzMouseLocation];
-        if (!self.eventSource) self.eventSource = CGEventSourceCreate(kCGEventSourceStatePrivate);
+        if (!self.eventSource) self.eventSource = NewTaggedPrivateEventSource();
         CGEventRef up = CGEventCreateMouseEvent(self.eventSource, kCGEventRightMouseUp, p, kCGMouseButtonRight);
         TagSyntheticMouseEvent(up);
         if (up) { CGEventPost(kCGSessionEventTap, up); CFRelease(up); }
@@ -2096,7 +2098,7 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
 #pragma mark - CGEvent Injection
 
 - (void)postKeyCode:(CGKeyCode)code flags:(CGEventFlags)flags {
-    if (!self.eventSource) self.eventSource = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    if (!self.eventSource) self.eventSource = NewTaggedPrivateEventSource();
     CGEventRef down = CGEventCreateKeyboardEvent(self.eventSource, code, true);
     CGEventRef up = CGEventCreateKeyboardEvent(self.eventSource, code, false);
     if (down) {
@@ -2120,7 +2122,7 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
     UniChar *buf = (UniChar *)calloc(len, sizeof(UniChar));
     [text getCharacters:buf range:NSMakeRange(0, len)];
 
-    if (!self.eventSource) self.eventSource = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    if (!self.eventSource) self.eventSource = NewTaggedPrivateEventSource();
     CGEventRef down = CGEventCreateKeyboardEvent(self.eventSource, 0, true);
     CGEventRef up = CGEventCreateKeyboardEvent(self.eventSource, 0, false);
     if (down) {
@@ -2181,7 +2183,7 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
         self.lpTracking = NO;
         if (self.lpRightDownPosted) {
             CGPoint p = [self currentQuartzMouseLocation];
-            if (!self.eventSource) self.eventSource = CGEventSourceCreate(kCGEventSourceStatePrivate);
+            if (!self.eventSource) self.eventSource = NewTaggedPrivateEventSource();
             CGEventRef up = CGEventCreateMouseEvent(self.eventSource, kCGEventRightMouseUp, p, kCGMouseButtonRight);
             TagSyntheticMouseEvent(up);
             if (up) { CGEventPost(kCGSessionEventTap, up); CFRelease(up); }
@@ -2237,7 +2239,7 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
 }
 
 - (void)trackpadMoveByDeltaX:(CGFloat)dx deltaY:(CGFloat)dy {
-    if (!self.eventSource) self.eventSource = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    if (!self.eventSource) self.eventSource = NewTaggedPrivateEventSource();
     CGPoint cur = self.tpInContact ? self.tpCursorQuartz : [self currentQuartzMouseLocation];
     CGPoint next = CGPointMake(cur.x + dx, cur.y + dy);
     NSRect ub = [self quartzUnionScreenBounds];
@@ -2255,7 +2257,7 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
 - (void)trackpadClickLeft {
     [self releaseDragLockIfNeeded];
     self.tpInContact = NO;
-    if (!self.eventSource) self.eventSource = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    if (!self.eventSource) self.eventSource = NewTaggedPrivateEventSource();
     CGPoint p = [self currentQuartzMouseLocation];
     CGEventRef down = CGEventCreateMouseEvent(self.eventSource, kCGEventLeftMouseDown, p, kCGMouseButtonLeft);
     CGEventRef up = CGEventCreateMouseEvent(self.eventSource, kCGEventLeftMouseUp, p, kCGMouseButtonLeft);
@@ -2270,7 +2272,7 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
 - (void)trackpadClickRight {
     [self releaseDragLockIfNeeded];
     self.tpInContact = NO;
-    if (!self.eventSource) self.eventSource = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    if (!self.eventSource) self.eventSource = NewTaggedPrivateEventSource();
     CGPoint p = [self currentQuartzMouseLocation];
     CGEventRef down = CGEventCreateMouseEvent(self.eventSource, kCGEventRightMouseDown, p, kCGMouseButtonRight);
     CGEventRef up = CGEventCreateMouseEvent(self.eventSource, kCGEventRightMouseUp, p, kCGMouseButtonRight);
@@ -2287,7 +2289,7 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
         [self releaseDragLockIfNeeded];
         return;
     }
-    if (!self.eventSource) self.eventSource = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    if (!self.eventSource) self.eventSource = NewTaggedPrivateEventSource();
     CGPoint p = [self currentQuartzMouseLocation];
     CGEventRef down = CGEventCreateMouseEvent(self.eventSource, kCGEventLeftMouseDown, p, kCGMouseButtonLeft);
     TagSyntheticMouseEvent(down);
@@ -2299,7 +2301,7 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
 
 - (void)releaseDragLockIfNeeded {
     if (self.syntheticLeftDown) {
-        if (!self.eventSource) self.eventSource = CGEventSourceCreate(kCGEventSourceStatePrivate);
+        if (!self.eventSource) self.eventSource = NewTaggedPrivateEventSource();
         CGPoint p = [self currentQuartzMouseLocation];
         CGEventRef up = CGEventCreateMouseEvent(self.eventSource, kCGEventLeftMouseUp, p, kCGMouseButtonLeft);
         TagSyntheticMouseEvent(up);
@@ -2332,7 +2334,7 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
         if (!s || !s.lpTracking || !s.longPressRightClickEnabled) return;
         if ([NSDate timeIntervalSinceReferenceDate] - s.lpStartTime < kLongPressRightDelay - 0.02) return;
         s.lpTracking = NO;
-        if (!s.eventSource) s.eventSource = CGEventSourceCreate(kCGEventSourceStatePrivate);
+        if (!s.eventSource) s.eventSource = NewTaggedPrivateEventSource();
         CGEventRef down = CGEventCreateMouseEvent(s.eventSource, kCGEventRightMouseDown, s.lpStartQuartz, kCGMouseButtonRight);
         TagSyntheticMouseEvent(down);
         if (down) { CGEventPost(kCGSessionEventTap, down); CFRelease(down); }
@@ -2360,7 +2362,7 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
     self.lpTimer = nil;
     self.lpTracking = NO;
     if (self.lpRightDownPosted) {
-        if (!self.eventSource) self.eventSource = CGEventSourceCreate(kCGEventSourceStatePrivate);
+        if (!self.eventSource) self.eventSource = NewTaggedPrivateEventSource();
         CGEventRef up = CGEventCreateMouseEvent(self.eventSource, kCGEventRightMouseUp, q, kCGMouseButtonRight);
         TagSyntheticMouseEvent(up);
         if (up) { CGEventPost(kCGSessionEventTap, up); CFRelease(up); }
@@ -2975,8 +2977,8 @@ int main(int argc, const char *argv[]) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                     KeyboardView *kv = d.keyView;
                     [kv layoutKeys];
-                        cvCenterAppKit.x += 214.0;
-                    cvCenterAppKit.y += 48.0;
+                    NSRect cvScreenR = [tw convertRectToScreen:[cv convertRect:cv.bounds toView:nil]];
+                    NSPoint cvCenterAppKit = NSMakePoint(NSMidX(cvScreenR), NSMidY(cvScreenR));
                     cvQuartz = [d quartzPointFromAppKit:cvCenterAppKit];
                     savedCursor = [d currentQuartzMouseLocation];
                     WarpCursorToQuartz(cvQuartz);
@@ -3124,7 +3126,7 @@ int main(int argc, const char *argv[]) {
                 [d.panel orderFrontRegardless];
                 WarpCursorToQuartz(cvQuartz);
 
-                CGEventSourceRef hwSrc = CGEventSourceCreate(kCGEventSourceStateHIDSystem);
+                CGEventSourceRef hwSrc = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
                 NSPoint cvAppKitMid = NSMakePoint(NSMidX([tw convertRectToScreen:[cv convertRect:cv.bounds toView:nil]]),
                                                  NSMidY([tw convertRectToScreen:[cv convertRect:cv.bounds toView:nil]]));
                 CGPoint cvMidQ = [d quartzPointFromAppKit:cvAppKitMid];
@@ -3171,7 +3173,7 @@ int main(int argc, const char *argv[]) {
                                             PostFakeHardwareLeft(hwSrc, kCGEventLeftMouseUp, dragEnd);
                                             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                                                 check(@"long_press_moved_cancels",
-                                                      gCtxRightDown == r2 && d.statLongPressCancelMoves >= (NSInteger)(c0 + 1) && !d.lpRightDownPosted,
+                                                      gCtxRightDown == r2 && (NSInteger)d.statLongPressCancelMoves >= (NSInteger)(c0 + 1) && !d.lpRightDownPosted,
                                                       [NSString stringWithFormat:@"rightDelta=%ld cancelMovesDelta=%ld",
                                                        (long)(gCtxRightDown - r2), (long)(d.statLongPressCancelMoves - c0)]);
 
