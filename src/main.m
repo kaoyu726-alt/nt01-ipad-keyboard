@@ -114,6 +114,15 @@ static NSString *TISStringProp(TISInputSourceRef src, CFStringRef key) {
 }
 @end
 
+@interface AppDelegate (ForwardDecls)
+- (void)fireKey:(KKey *)k;
+- (void)requestAccessibilityAndOpenSettings;
+- (void)refreshAutoVisibility;
+- (void)ensureAXObserverOnFrontmostApp;
+- (void)toggleFromExternalTrigger;
+- (void)refreshInputSourceLabels;
+@end
+
 #pragma mark - Keycode Mapping
 
 static int KeyCodeForChar(unichar c, BOOL *needShift) {
@@ -207,7 +216,7 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
 #pragma mark - Keyboard View
 
 @interface KeyboardView : NSView
-@property (nonatomic, weak) id owner;
+@property (nonatomic, weak) AppDelegate *owner;
 @property (nonatomic, strong) NSMutableArray<NSArray<KKey *> *> *rows;
 @property (nonatomic, assign) KShiftMode shiftMode;
 @property (nonatomic, assign) KPageMode pageMode;
@@ -835,7 +844,7 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
 static AppDelegate *gSharedDelegate = nil;
 
 static void AXFocusObserverCallback(AXObserverRef observer, AXUIElementRef element, CFStringRef notification, void *refcon) {
-    id delegate = (__bridge id)refcon;
+    AppDelegate *delegate = (__bridge AppDelegate *)refcon;
     if (!delegate) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         // Small debounce: apps update text focus slightly after window focus.
@@ -847,7 +856,7 @@ static void AXFocusObserverCallback(AXObserverRef observer, AXUIElementRef eleme
 }
 
 static OSStatus HotKeyEventHandler(EventHandlerCallRef nextHandler, EventRef event, void *userData) {
-    id delegate = (__bridge id)userData;
+    AppDelegate *delegate = (__bridge AppDelegate *)userData;
     if (delegate) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [delegate toggleFromExternalTrigger];
@@ -857,7 +866,7 @@ static OSStatus HotKeyEventHandler(EventHandlerCallRef nextHandler, EventRef eve
 }
 
 static void TISChangedCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
-    id delegate = (__bridge id)observer;
+    AppDelegate *delegate = (__bridge AppDelegate *)observer;
     if (!delegate) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         [delegate refreshInputSourceLabels];
