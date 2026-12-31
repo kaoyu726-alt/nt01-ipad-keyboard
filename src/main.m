@@ -7,6 +7,8 @@
 // - Shift one-shot / double-tap caps lock, 123 -> #+= -> ABC symbol pages.
 // - Chinese/English switch via TIS (ABC <-> SCIM.ITABC) with CGEvent fallback.
 // - CGEvent keycode/unicode injection via private event source.
+// - Long-press right-click (0.55s stationary, 12pt threshold) via active CGEventTap.
+// - Virtual trackpad mode with relative cursor, tap left/right, drag lock & sensitivity.
 // - CLI self-test modes for headless SSH verification.
 
 #import <Cocoa/Cocoa.h>
@@ -16,6 +18,23 @@
 #import <QuartzCore/QuartzCore.h>
 
 static NSString * const kDefaultsPinnedKey = @"NT01KeyboardPinned";
+static NSString * const kDefaultsTrackpadKey = @"NT01KeyboardTrackpadMode";
+static NSString * const kDefaultsLpRightKey = @"NT01LongPressRightClick";
+static NSString * const kDefaultsSensLevelKey = @"NT01TrackpadSensLevel";
+static const int64_t kNT01SyntheticEventTag = 0x4E54314B; // 'NT1K' marks keyboard-generated mouse events
+static const NSTimeInterval kLongPressRightDelay = 0.55;
+static const CGFloat kLongPressMoveTolerance = 12.0;
+
+static CGFloat KeyAreaHeightForVisibleFrame(NSRect vf) {
+    return round(MIN(395.0, MAX(280.0, vf.size.height * 0.40)));
+}
+
+static void TagSyntheticMouseEvent(CGEventRef ev) {
+    if (!ev) return;
+    CGEventSetIntegerValueField(ev, kCGEventSourceUserData, kNT01SyntheticEventTag);
+    CGEventSourceRef src = CGEventGetSource(ev);
+    if (src) CGEventSourceSetUserData(src, kNT01SyntheticEventTag);
+}
 static NSString * const kSettingsPaneURL = @"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
 static const uint32_t kHotKeyIDValue = 0x4E54314B; // 'NT1K'
 
@@ -28,7 +47,12 @@ typedef NS_ENUM(NSInteger, KKeyKind) {
     KKeyReturn,
     KKeyTab,
     KKeyDismiss,
-    KKeyLang
+    KKeyLang,
+    KKeyTpKeyboard,
+    KKeyTpLeftClick,
+    KKeyTpDragLock,
+    KKeyTpRightClick,
+    KKeyTpSensitivity
 };
 
 typedef NS_ENUM(NSInteger, KIconKind) {
@@ -122,6 +146,18 @@ static NSString *TISStringProp(TISInputSourceRef src, CFStringRef key) {
 - (void)ensureAXObserverOnFrontmostApp;
 - (void)toggleFromExternalTrigger;
 - (void)refreshInputSourceLabels;
+- (void)toggleTrackpadMode;
+- (void)setTrackpadMode:(BOOL)on;
+- (void)toggleLongPressRightClick;
+- (void)setLongPressRightClickEnabled:(BOOL)on;
+- (void)trackpadBeginContact;
+- (void)trackpadEndContact;
+- (void)trackpadMoveByDeltaX:(CGFloat)dx deltaY:(CGFloat)dy;
+- (void)trackpadClickLeft;
+- (void)trackpadClickRight;
+- (void)toggleTrackpadDragLock;
+- (void)cycleTrackpadSensitivity;
+- (void)releaseDragLockIfNeeded;
 @end
 
 #pragma mark - Keycode Mapping
@@ -230,6 +266,22 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
 @property (nonatomic, assign) BOOL bannerShown;
 @property (nonatomic, strong) NSFont *keyFont;
 @property (nonatomic, strong) NSFont *smallFont;
+@property (nonatomic, assign) BOOL trackpadMode;
+@property (nonatomic, assign) BOOL longPressRightClickEnabled;
+@property (nonatomic, assign) BOOL dragLocked;
+@property (nonatomic, assign) NSInteger sensLevel;
+@property (nonatomic, assign) NSRect tpPadFrame;
+@property (nonatomic, assign) NSRect pillLongPressFrame;
+@property (nonatomic, assign) NSRect pillModeFrame;
+@property (nonatomic, assign) BOOL tpTouchActive;
+@property (nonatomic, assign) NSPoint tpTouchPoint;
+- (CGFloat)sensitivityMultiplier;
+- (NSString *)sensitivityTitle;
+- (void)drawPillInRect:(NSRect)r title:(NSString *)title active:(BOOL)active accent:(BOOL)accent;
+- (void)drawTrackpadSurface;
+- (void)drawCursorArrowAt:(NSPoint)origin scale:(CGFloat)scale;
+- (NSArray<NSTouch *> *)activeTouchesInTrackpadForEvent:(NSEvent *)event;
+- (NSPoint)centroidForTouches:(NSArray<NSTouch *> *)touches;
 @end
 
 @implementation KeyboardView {
@@ -239,6 +291,19 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
     NSTimeInterval _lastTouchTime;
     NSTimer *_shiftLongPressTimer;
     BOOL _shiftLongPressFired;
+    BOOL _tpSessionActive;
+    BOOL _tpTracking;
+    BOOL _tpCancelled;
+    BOOL _tpMoved;
+    NSPoint _tpLastPoint;
+    NSPoint _tpStartPoint;
+    NSTimeInterval _tpStartTime;
+    CGFloat _tpAccumDist;
+    BOOL _tpTwoFinger;
+    BOOL _tpTwoFingerMoved;
+    NSTimeInterval _tpTwoFingerStartTime;
+    CGFloat _tpTwoFingerDist;
+    NSPoint _tpTwoFingerLastCentroid;
 }
 
 - (instancetype)initWithFrame:(NSRect)frameRect owner:(AppDelegate *)owner {
@@ -271,6 +336,56 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
     [self setNeedsDisplay:YES];
 }
 
+- (void)setTrackpadMode:(BOOL)m {
+    if (_trackpadMode != m) {
+        _tpSessionActive = NO;
+        _tpTracking = NO;
+        _tpTwoFinger = NO;
+        self.tpTouchActive = NO;
+    }
+    _trackpadMode = m;
+    if (m) {
+        self.pressedKey = nil;
+        self.hoverKey = nil;
+        [self stopRepeatTimers];
+    }
+    [self rebuildKeysPreservingFrames];
+    [self setNeedsDisplay:YES];
+}
+
+- (void)setDragLocked:(BOOL)v {
+    _dragLocked = v;
+    if (self.trackpadMode) [self rebuildKeysPreservingFrames];
+    [self setNeedsDisplay:YES];
+}
+
+- (void)setLongPressRightClickEnabled:(BOOL)v {
+    _longPressRightClickEnabled = v;
+    [self setNeedsDisplay:YES];
+}
+
+- (void)setSensLevel:(NSInteger)v {
+    _sensLevel = MAX(0, MIN(2, v));
+    if (self.trackpadMode) [self rebuildKeysPreservingFrames];
+    [self setNeedsDisplay:YES];
+}
+
+- (CGFloat)sensitivityMultiplier {
+    switch (self.sensLevel) {
+        case 0: return 0.8;
+        case 2: return 2.0;
+        default: return 1.3;
+    }
+}
+
+- (NSString *)sensitivityTitle {
+    switch (self.sensLevel) {
+        case 0: return @"精准 0.8x";
+        case 2: return @"加速 2.0x";
+        default: return @"标准 1.3x";
+    }
+}
+
 - (void)rebuildKeysPreservingFrames {
     [self rebuildKeys];
     [self layoutKeys];
@@ -281,6 +396,19 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
     self.pressedKey = nil;
     self.hoverKey = nil;
     self.rows = [NSMutableArray array];
+
+    if (self.trackpadMode) {
+        NSString *dragLabel = self.dragLocked ? @"拖移中·放下" : @"拖移锁定";
+        [self.rows addObject:Row(@[
+            MakeKey(KKeyTpKeyboard, @"⌨ 键盘", 2.2),
+            MakeKey(KKeyTpLeftClick, @"左键", 1.7),
+            MakeKey(KKeyTpDragLock, dragLabel, 2.6),
+            MakeKey(KKeyTpRightClick, @"右键", 1.7),
+            MakeKey(KKeyTpSensitivity, [self sensitivityTitle], 1.8),
+            MakeKey(KKeyDismiss, @"收起", 3.0)
+        ])];
+        return;
+    }
 
     if (self.pageMode == KPageLetters) {
         [self.rows addObject:Row(@[
@@ -394,7 +522,7 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
     CGFloat padInside = 12.0;
     CGFloat padX = cardX + padInside;
     CGFloat gap = 8.0;
-    CGFloat topPad = 20.0;
+    CGFloat topPad = 32.0;
     CGFloat bottomPad = 12.0;
     CGFloat bH = [self bannerHeight];
     CGFloat totalCardH = b.size.height - cardBottom;
@@ -405,6 +533,26 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
 
     self.keyFont = [NSFont systemFontOfSize:MAX(14.0, MIN(29.0, rowH * 0.37)) weight:NSFontWeightMedium];
     self.smallFont = [NSFont systemFontOfSize:MAX(12.0, MIN(18.0, rowH * 0.27)) weight:NSFontWeightMedium];
+
+    CGFloat pillY = cardBottom + bH + 5.0;
+    self.pillLongPressFrame = NSMakeRect(padX, pillY, 152.0, 22.0);
+    self.pillModeFrame = NSMakeRect(NSMaxX(b) - padX - 128.0, pillY, 128.0, 22.0);
+
+    if (self.trackpadMode) {
+        CGFloat tpRowH = MAX(44.0, MIN(68.0, rowH));
+        CGFloat bottomRowY = b.size.height - bottomPad - tpRowH;
+        CGFloat padY = cardBottom + bH + topPad;
+        CGFloat padH = MAX(40.0, bottomRowY - gap - padY);
+        self.tpPadFrame = NSMakeRect(padX, padY, contentW, padH);
+        NSArray<KKey *> *r = self.rows.firstObject ?: @[];
+        CGFloat xUnits = 0.0;
+        for (KKey *k in r) {
+            k.frame = NSMakeRect(padX + xUnits * unitPlusGap, bottomRowY, k.weight * unitPlusGap - gap, tpRowH);
+            xUnits += k.weight;
+        }
+        return;
+    }
+    self.tpPadFrame = NSZeroRect;
 
     for (NSUInteger ri = 0; ri < self.rows.count && ri < 4; ri++) {
         NSArray<KKey *> *r = self.rows[ri];
@@ -539,6 +687,120 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
     [label drawAtPoint:NSMakePoint(NSMaxX(kbRect) + 10.0, NSMidY(frame) - labelSz.height / 2.0) withAttributes:labelAttrs];
 }
 
+- (void)drawPillInRect:(NSRect)r title:(NSString *)title active:(BOOL)active accent:(BOOL)accent {
+    NSColor *bg = nil;
+    NSColor *fg = nil;
+    NSColor *border = nil;
+    if (active && accent) {
+        bg = [NSColor colorWithCalibratedRed:0.06 green:0.50 blue:0.97 alpha:1.0];
+        fg = NSColor.whiteColor;
+        border = [NSColor colorWithCalibratedRed:0.06 green:0.50 blue:0.97 alpha:1.0];
+    } else if (active) {
+        bg = NSColor.whiteColor;
+        fg = [NSColor colorWithCalibratedRed:0.05 green:0.40 blue:0.88 alpha:1.0];
+        border = [NSColor colorWithCalibratedRed:0.30 green:0.60 blue:0.95 alpha:0.7];
+    } else {
+        bg = [NSColor colorWithCalibratedWhite:0.79 alpha:1.0];
+        fg = [NSColor colorWithCalibratedWhite:0.32 alpha:1.0];
+        border = [NSColor colorWithCalibratedWhite:0.55 alpha:0.35];
+    }
+    [bg setFill];
+    NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:r xRadius:11.0 yRadius:11.0];
+    [p fill];
+    [border setStroke];
+    p.lineWidth = 1.0;
+    [p stroke];
+
+    NSFont *f = [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
+    NSDictionary *attrs = @{ NSFontAttributeName: f, NSForegroundColorAttributeName: fg };
+    NSSize sz = [title sizeWithAttributes:attrs];
+    [title drawAtPoint:NSMakePoint(NSMidX(r) - sz.width / 2.0, NSMidY(r) - sz.height / 2.0) withAttributes:attrs];
+}
+
+- (void)drawCursorArrowAt:(NSPoint)origin scale:(CGFloat)scale {
+    NSBezierPath *p = [NSBezierPath bezierPath];
+    [p moveToPoint:NSMakePoint(origin.x, origin.y)];
+    [p lineToPoint:NSMakePoint(origin.x, origin.y + 22.0 * scale)];
+    [p lineToPoint:NSMakePoint(origin.x + 5.5 * scale, origin.y + 17.0 * scale)];
+    [p lineToPoint:NSMakePoint(origin.x + 9.5 * scale, origin.y + 25.0 * scale)];
+    [p lineToPoint:NSMakePoint(origin.x + 12.8 * scale, origin.y + 23.5 * scale)];
+    [p lineToPoint:NSMakePoint(origin.x + 8.8 * scale, origin.y + 15.8 * scale)];
+    [p lineToPoint:NSMakePoint(origin.x + 15.8 * scale, origin.y + 15.8 * scale)];
+    [p closePath];
+    [NSColor.whiteColor setFill];
+    [p fill];
+    [[NSColor colorWithCalibratedWhite:0.12 alpha:1.0] setStroke];
+    p.lineWidth = 1.6;
+    p.lineJoinStyle = NSLineJoinStyleRound;
+    [p stroke];
+}
+
+- (void)drawTrackpadSurface {
+    NSRect pad = self.tpPadFrame;
+    if (NSIsEmptyRect(pad)) return;
+    CGFloat radius = 16.0;
+
+    NSColor *bg = [NSColor colorWithCalibratedWhite:0.995 alpha:1.0];
+    NSColor *border = [NSColor colorWithCalibratedWhite:0.58 alpha:0.45];
+    if (self.dragLocked) {
+        bg = [NSColor colorWithCalibratedRed:0.86 green:0.92 blue:1.0 alpha:1.0];
+        border = [NSColor colorWithCalibratedRed:0.06 green:0.50 blue:0.97 alpha:0.95];
+    } else if (self.tpTouchActive) {
+        bg = [NSColor colorWithCalibratedRed:0.94 green:0.97 blue:1.0 alpha:1.0];
+    }
+
+    [NSGraphicsContext saveGraphicsState];
+    NSShadow *sh = [NSShadow new];
+    sh.shadowColor = [NSColor colorWithCalibratedWhite:0 alpha:0.10];
+    sh.shadowOffset = NSMakeSize(0, 2);
+    sh.shadowBlurRadius = 6;
+    [sh set];
+    [bg setFill];
+    NSBezierPath *bp = [NSBezierPath bezierPathWithRoundedRect:pad xRadius:radius yRadius:radius];
+    [bp fill];
+    [NSGraphicsContext restoreGraphicsState];
+
+    [border setStroke];
+    bp.lineWidth = self.dragLocked ? 2.2 : 1.2;
+    [bp stroke];
+
+    NSRect inner = NSInsetRect(pad, 10.0, 10.0);
+    [[NSColor colorWithCalibratedWhite:0.50 alpha:0.16] setStroke];
+    NSBezierPath *ip = [NSBezierPath bezierPathWithRoundedRect:inner xRadius:10.0 yRadius:10.0];
+    ip.lineWidth = 1.0;
+    [ip stroke];
+
+    // Touch contact ripple indicator.
+    if (self.tpTouchActive && NSPointInRect(self.tpTouchPoint, NSInsetRect(pad, -20, -20))) {
+        NSRect c = NSMakeRect(self.tpTouchPoint.x - 24.0, self.tpTouchPoint.y - 24.0, 48.0, 48.0);
+        [[NSColor colorWithCalibratedRed:0.10 green:0.50 blue:0.98 alpha:0.12] setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:c] fill];
+        [[NSColor colorWithCalibratedRed:0.10 green:0.50 blue:0.98 alpha:0.35] setStroke];
+        NSBezierPath *cp = [NSBezierPath bezierPathWithOvalInRect:c];
+        cp.lineWidth = 1.5;
+        [cp stroke];
+    }
+
+    // Center arrow icon + title + subtitle.
+    CGFloat topOfGroup = NSMinY(pad) + pad.size.height * 0.24;
+    [self drawCursorArrowAt:NSMakePoint(NSMidX(pad) - 7.0, topOfGroup) scale:1.05];
+
+    NSString *title = self.dragLocked ? @"拖移锁定中 · 单指滑动拖动对象" : @"虚拟触控板";
+    NSColor *titleColor = self.dragLocked ? [NSColor colorWithCalibratedRed:0.05 green:0.38 blue:0.88 alpha:1.0]
+                                          : [NSColor colorWithCalibratedWhite:0.14 alpha:1.0];
+    NSDictionary *ta = @{ NSFontAttributeName: [NSFont systemFontOfSize:19 weight:NSFontWeightMedium],
+                          NSForegroundColorAttributeName: titleColor };
+    NSSize tsz = [title sizeWithAttributes:ta];
+    [title drawAtPoint:NSMakePoint(NSMidX(pad) - tsz.width / 2.0, topOfGroup + 36.0) withAttributes:ta];
+
+    NSString *sub = self.dragLocked ? @"拖移完成后点「拖移中·放下」或「左键」释放"
+                                    : @"单指滑动移动光标 · 轻点左键 · 双指轻点右键";
+    NSDictionary *sa = @{ NSFontAttributeName: [NSFont systemFontOfSize:13.5 weight:NSFontWeightRegular],
+                          NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:0.44 alpha:1.0] };
+    NSSize ssz = [sub sizeWithAttributes:sa];
+    [sub drawAtPoint:NSMakePoint(NSMidX(pad) - ssz.width / 2.0, topOfGroup + 68.0) withAttributes:sa];
+}
+
 - (void)drawRect:(NSRect)dirtyRect {
     NSRect b = self.bounds;
 
@@ -582,6 +844,19 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
         [[NSBezierPath bezierPathWithRoundedRect:grab xRadius:2.25 yRadius:2.25] fill];
     }
 
+    [self drawPillInRect:self.pillLongPressFrame
+                   title:(self.longPressRightClickEnabled ? @"长按右键 · 开" : @"长按右键 · 关")
+                  active:self.longPressRightClickEnabled
+                  accent:NO];
+    [self drawPillInRect:self.pillModeFrame
+                   title:(self.trackpadMode ? @"返回键盘" : @"触控板")
+                  active:self.trackpadMode
+                  accent:self.trackpadMode];
+
+    if (self.trackpadMode) {
+        [self drawTrackpadSurface];
+    }
+
     CGFloat radius = MIN(12.0, card.size.height * 0.04 + 7.0);
     for (NSArray<KKey *> *r in self.rows) {
         for (KKey *k in r) {
@@ -601,7 +876,13 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
             } else if (k.kind == KKeyShift && self.shiftMode == KShiftOn) {
                 bg = NSColor.whiteColor;
                 fg = [NSColor colorWithCalibratedRed:0.04 green:0.43 blue:0.98 alpha:1.0];
-            } else if (k.kind == KKeyChar || k.kind == KKeySpace) {
+            } else if (k.kind == KKeyTpDragLock && self.dragLocked) {
+                bg = [NSColor colorWithCalibratedRed:0.06 green:0.50 blue:0.97 alpha:1.0];
+                fg = NSColor.whiteColor;
+            } else if (k.kind == KKeyTpLeftClick) {
+                bg = [NSColor colorWithCalibratedRed:0.86 green:0.92 blue:1.0 alpha:1.0];
+                fg = [NSColor colorWithCalibratedRed:0.05 green:0.36 blue:0.85 alpha:1.0];
+            } else if (k.kind == KKeyChar || k.kind == KKeySpace || k.kind == KKeyTpRightClick) {
                 bg = [NSColor colorWithCalibratedWhite:0.995 alpha:1.0];
             } else {
                 bg = [NSColor colorWithCalibratedRed:0.79 green:0.80 blue:0.835 alpha:1.0];
@@ -642,7 +923,7 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
                     NSSize sz = [label sizeWithAttributes:attrs];
                     [label drawAtPoint:NSMakePoint(NSMidX(drawFrame) - sz.width/2.0, NSMidY(drawFrame) - sz.height/2.0) withAttributes:attrs];
                 } else {
-                    NSFont *font = (k.kind == KKeyChar && label.length == 1) ? self.keyFont : self.smallFont;
+                    NSFont *font = ((k.kind == KKeyChar && label.length == 1) || k.kind == KKeyTpLeftClick || k.kind == KKeyTpRightClick) ? self.keyFont : self.smallFont;
                     if ([label isEqualToString:@"中/英"]) font = [NSFont systemFontOfSize:self.smallFont.pointSize + 1.5 weight:NSFontWeightMedium];
                     NSDictionary *attrs = @{ NSFontAttributeName: font, NSForegroundColorAttributeName: fg };
                     NSSize sz = [label sizeWithAttributes:attrs];
@@ -735,6 +1016,37 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
         [self.owner requestAccessibilityAndOpenSettings];
         return;
     }
+    if (NSPointInRect(p, self.pillLongPressFrame)) {
+        [self.owner toggleLongPressRightClick];
+        return;
+    }
+    if (NSPointInRect(p, self.pillModeFrame)) {
+        [self.owner toggleTrackpadMode];
+        return;
+    }
+    if (self.trackpadMode) {
+        [self stopRepeatTimers];
+        self.pressedKey = nil;
+        self.hoverKey = nil;
+        self.backspaceCancelled = NO;
+        _tpSessionActive = NSPointInRect(p, self.tpPadFrame);
+        _tpTracking = _tpSessionActive;
+        _tpCancelled = NO;
+        _tpMoved = NO;
+        _tpLastPoint = p;
+        _tpStartPoint = p;
+        _tpStartTime = [NSDate timeIntervalSinceReferenceDate];
+        _tpAccumDist = 0;
+        if (_tpSessionActive) {
+            self.tpTouchActive = YES;
+            self.tpTouchPoint = p;
+            [self.owner trackpadBeginContact];
+            [self setNeedsDisplay:YES];
+            return;
+        }
+        [self setNeedsDisplay:YES];
+        // Fall through so bottom-row trackpad buttons get normal press/retarget handling.
+    }
     KKey *k = [self keyAtPoint:p slop:0.0];
     // Small edge dead-zone so exact gaps don't randomly select a neighbor on press.
     if (k && !NSPointInRect(p, k.frame)) k = nil;
@@ -767,8 +1079,36 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
 }
 
 - (void)pointerMovedTo:(NSPoint)p {
-    if (!self.pressedKey) return;
     self.pointerPoint = p;
+    if (_tpSessionActive) {
+        if (!NSPointInRect(p, NSInsetRect(self.tpPadFrame, -16.0, -16.0))) {
+            _tpCancelled = YES;
+            _tpTracking = NO;
+            self.tpTouchActive = NO;
+            [self.owner trackpadEndContact];
+            [self setNeedsDisplay:YES];
+            return;
+        }
+        _tpTracking = YES;
+        if (!_tpCancelled) {
+            CGFloat dx = p.x - _tpLastPoint.x;
+            CGFloat dy = p.y - _tpLastPoint.y;
+            _tpLastPoint = p;
+            self.tpTouchPoint = p;
+            if (fabs(dx) > 90.0) dx = (dx > 0 ? 90.0 : -90.0);
+            if (fabs(dy) > 90.0) dy = (dy > 0 ? 90.0 : -90.0);
+            _tpAccumDist += hypot(dx, dy);
+            if (_tpAccumDist > 7.0) _tpMoved = YES;
+            if (fabs(dx) >= 0.3 || fabs(dy) >= 0.3) {
+                CGFloat sens = [self sensitivityMultiplier];
+                [self.owner trackpadMoveByDeltaX:dx * sens deltaY:dy * sens];
+            }
+        }
+        self.tpTouchPoint = p;
+        [self setNeedsDisplay:YES];
+        return;
+    }
+    if (!self.pressedKey) return;
     KKey *under = [self keyAtPoint:p slop:8.0];
     if (under != self.hoverKey) {
         self.hoverKey = under;
@@ -784,6 +1124,20 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
 - (void)pointerEndedAt:(NSPoint)p cancelled:(BOOL)cancelled {
     BOOL shiftLongFired = _shiftLongPressFired;
     [self stopRepeatTimers];
+    if (_tpSessionActive) {
+        NSTimeInterval dt = [NSDate timeIntervalSinceReferenceDate] - _tpStartTime;
+        BOOL tap = (!cancelled && !_tpCancelled && !_tpMoved && dt < 0.35);
+        _tpSessionActive = NO;
+        _tpTracking = NO;
+        _tpCancelled = NO;
+        self.tpTouchActive = NO;
+        [self.owner trackpadEndContact];
+        [self setNeedsDisplay:YES];
+        if (tap && !self.dragLocked) {
+            [self.owner trackpadClickLeft];
+        }
+        return;
+    }
     KKey *downKey = self.pressedKey;
     KKey *targetKey = self.hoverKey;
     self.pressedKey = nil;
@@ -831,11 +1185,62 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
 - (void)mouseExited:(NSEvent *)event {
     if (self.pressedKey) self.hoverKey = nil;
 }
+- (void)rightMouseDown:(NSEvent *)event {
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    if (self.trackpadMode && NSPointInRect(p, self.tpPadFrame)) {
+        [self.owner trackpadClickRight];
+        return;
+    }
+    [super rightMouseDown:event];
+}
 
 #pragma mark - Direct Touch Events (in case multi-touch digitizer events are delivered)
 
+- (NSArray<NSTouch *> *)activeTouchesInTrackpadForEvent:(NSEvent *)event {
+    if (!self.trackpadMode || NSIsEmptyRect(self.tpPadFrame)) return @[];
+    NSTouchPhase mask = (NSTouchPhaseBegan | NSTouchPhaseMoved | NSTouchPhaseStationary);
+    NSArray<NSTouch *> *all = [event touchesMatchingPhase:mask inView:self];
+    NSMutableArray<NSTouch *> *out = [NSMutableArray array];
+    NSRect padHit = NSInsetRect(self.tpPadFrame, -12.0, -12.0);
+    for (NSTouch *t in all) {
+        if (NSPointInRect([t locationInView:self], padHit)) [out addObject:t];
+    }
+    return out;
+}
+
+- (NSPoint)centroidForTouches:(NSArray<NSTouch *> *)touches {
+    if (!touches.count) return NSZeroPoint;
+    CGFloat sx = 0, sy = 0;
+    for (NSTouch *t in touches) {
+        NSPoint p = [t locationInView:self];
+        sx += p.x;
+        sy += p.y;
+    }
+    return NSMakePoint(sx / touches.count, sy / touches.count);
+}
+
 - (void)touchesBeganWithEvent:(NSEvent *)event {
     _lastTouchTime = [NSDate timeIntervalSinceReferenceDate];
+    if (self.trackpadMode) {
+        NSArray<NSTouch *> *padTouches = [self activeTouchesInTrackpadForEvent:event];
+        if (padTouches.count >= 2) {
+            if (!_tpTwoFinger) {
+                _tpTwoFinger = YES;
+                _tpTwoFingerMoved = NO;
+                _tpTwoFingerDist = 0;
+                _tpTwoFingerStartTime = [NSDate timeIntervalSinceReferenceDate];
+            }
+            _tpTwoFingerLastCentroid = [self centroidForTouches:padTouches];
+            // Suppress single-finger tap when a second finger joins.
+            _tpSessionActive = NO;
+            _tpTracking = NO;
+            self.tpTouchActive = NO;
+            [self.owner trackpadEndContact];
+            [self setNeedsDisplay:YES];
+            return;
+        }
+        if (_tpTwoFinger) return;
+    }
     for (NSTouch *t in [event touchesMatchingPhase:NSTouchPhaseBegan inView:self]) {
         if (!_trackedTouch) {
             _trackedTouch = t;
@@ -845,6 +1250,22 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
 }
 - (void)touchesMovedWithEvent:(NSEvent *)event {
     _lastTouchTime = [NSDate timeIntervalSinceReferenceDate];
+    if (self.trackpadMode && _tpTwoFinger) {
+        NSArray<NSTouch *> *padTouches = [self activeTouchesInTrackpadForEvent:event];
+        if (padTouches.count > 0) {
+            NSPoint c = [self centroidForTouches:padTouches];
+            CGFloat dx = c.x - _tpTwoFingerLastCentroid.x;
+            CGFloat dy = c.y - _tpTwoFingerLastCentroid.y;
+            _tpTwoFingerLastCentroid = c;
+            _tpTwoFingerDist += hypot(dx, dy);
+            if (_tpTwoFingerDist > 12.0) _tpTwoFingerMoved = YES;
+            if (fabs(dx) >= 0.3 || fabs(dy) >= 0.3) {
+                CGFloat sens = [self sensitivityMultiplier];
+                [self.owner trackpadMoveByDeltaX:dx * sens deltaY:dy * sens];
+            }
+        }
+        return;
+    }
     if (!_trackedTouch) return;
     for (NSTouch *t in [event touchesMatchingPhase:NSTouchPhaseMoved inView:self]) {
         if ([t.identity isEqual:_trackedTouch.identity]) {
@@ -855,6 +1276,25 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
 }
 - (void)touchesEndedWithEvent:(NSEvent *)event {
     _lastTouchTime = [NSDate timeIntervalSinceReferenceDate];
+    if (self.trackpadMode && _tpTwoFinger) {
+        NSArray<NSTouch *> *rem = [self activeTouchesInTrackpadForEvent:event];
+        if (rem.count < 2) {
+            NSTimeInterval dt = [NSDate timeIntervalSinceReferenceDate] - _tpTwoFingerStartTime;
+            BOOL tap2 = (rem.count == 0 && !_tpTwoFingerMoved && dt < 0.40);
+            if (rem.count == 0) _tpTwoFinger = NO;
+            _tpTwoFingerMoved = YES; // once one finger lifts early, never fire on last lift
+            if (tap2) {
+                _tpTwoFinger = NO;
+                [self.owner trackpadClickRight];
+            }
+            if (!_tpTwoFinger) {
+                _trackedTouch = nil;
+                [self.owner trackpadEndContact];
+            }
+            return;
+        }
+        return;
+    }
     if (!_trackedTouch) return;
     for (NSTouch *t in [event touchesMatchingPhase:NSTouchPhaseEnded inView:self]) {
         if ([t.identity isEqual:_trackedTouch.identity]) {
@@ -865,6 +1305,11 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
     }
 }
 - (void)touchesCancelledWithEvent:(NSEvent *)event {
+    _tpSessionActive = NO;
+    _tpTracking = NO;
+    _tpTwoFinger = NO;
+    self.tpTouchActive = NO;
+    [self.owner trackpadEndContact];
     if (!_trackedTouch) return;
     [self pointerEndedAt:NSZeroPoint cancelled:YES];
     _trackedTouch = nil;
@@ -909,6 +1354,36 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
 @property (nonatomic, assign) CGEventSourceRef eventSource;
 @property (nonatomic, assign) EventHotKeyRef hotKeyRef;
 @property (nonatomic, copy) void (^selfTestCompletion)(void);
+@property (nonatomic, assign) BOOL trackpadMode;
+@property (nonatomic, assign) BOOL longPressRightClickEnabled;
+@property (nonatomic, assign) BOOL dragLocked;
+@property (nonatomic, assign) BOOL syntheticLeftDown;
+@property (nonatomic, assign) NSInteger trackpadSensLevel;
+@property (nonatomic, assign) BOOL tpInContact;
+@property (nonatomic, assign) CGPoint tpCursorQuartz;
+@property (nonatomic, assign) NSUInteger statLeftClicks;
+@property (nonatomic, assign) NSUInteger statRightClicks;
+@property (nonatomic, assign) NSUInteger statLongPressRightClicks;
+@property (nonatomic, assign) NSUInteger statMouseMoves;
+@property (nonatomic, assign) NSUInteger statLongPressCancelMoves;
+@property (nonatomic, assign) BOOL lpTracking;
+@property (nonatomic, assign) BOOL lpRightDownPosted;
+@property (nonatomic, assign) CGPoint lpStartQuartz;
+@property (nonatomic, assign) NSTimeInterval lpStartTime;
+@property (nonatomic, strong) NSTimer *lpTimer;
+@property (nonatomic, assign) CFMachPortRef eventTapPort;
+@property (nonatomic, assign) CFRunLoopSourceRef eventTapSource;
+@property (nonatomic, strong) id passiveMouseMonitor;
+
+- (CGPoint)currentQuartzMouseLocation;
+- (CGPoint)quartzPointFromAppKit:(NSPoint)p;
+- (NSPoint)appKitPointFromQuartz:(CGPoint)q;
+- (void)lpHandleMouseDownAtQuartz:(CGPoint)q;
+- (void)lpHandleMouseDraggedToQuartz:(CGPoint)q;
+- (void)lpHandleMouseUpAtQuartz:(CGPoint)q;
+- (void)noteExternalLeftMouseDown;
+- (void)setupLeftMouseTapOrMonitor;
+- (void)teardownLeftMouseTap;
 @end
 
 static AppDelegate *gSharedDelegate = nil;
@@ -935,6 +1410,42 @@ static OSStatus HotKeyEventHandler(EventHandlerCallRef nextHandler, EventRef eve
     return noErr;
 }
 
+static CGEventRef LongPressRightClickTapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon) {
+    AppDelegate *s = refcon ? (__bridge AppDelegate *)refcon : gSharedDelegate;
+    if (!s) return event;
+    uint32_t rawType = (uint32_t)type;
+    if (type == kCGEventTapDisabledByTimeout || rawType == 0xFFFFFFFEu) {
+        if (s.eventTapPort) CGEventTapEnable(s.eventTapPort, true);
+        return event;
+    }
+    // Ignore our own keyboard-generated mouse events so drag-lock never self-triggers right-click.
+    if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == kNT01SyntheticEventTag) return event;
+
+    CGPoint q = CGEventGetLocation(event);
+    if (s.panel) {
+        NSPoint appKitP = [s appKitPointFromQuartz:q];
+        if (NSPointInRect(appKitP, s.panel.frame)) return event;
+    }
+
+    if (type == kCGEventLeftMouseDown) {
+        [s noteExternalLeftMouseDown];
+        [s lpHandleMouseDownAtQuartz:q];
+        return event;
+    } else if (type == kCGEventLeftMouseDragged) {
+        [s lpHandleMouseDraggedToQuartz:q];
+        // Once right-button-down was synthesized, swallow finger drag jitter before lift.
+        if (s.lpRightDownPosted) return NULL;
+        return event;
+    } else if (type == kCGEventLeftMouseUp) {
+        BOOL swallow = s.lpRightDownPosted;
+        [s lpHandleMouseUpAtQuartz:q];
+        // Swallow the physical left-up so the freshly opened context menu stays open.
+        if (swallow) return NULL;
+        return event;
+    }
+    return event;
+}
+
 static void TISChangedCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
     id<AppDelegateActions> delegate = (__bridge AppDelegate *)observer;
     if (!delegate) return;
@@ -958,7 +1469,7 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
     _eventSource = CGEventSourceCreate(kCGEventSourceStatePrivate);
 
     NSRect vf = [self targetScreen].visibleFrame;
-    CGFloat keyAreaH = round(MIN(370.0, MAX(260.0, vf.size.height * 0.37)));
+    CGFloat keyAreaH = KeyAreaHeightForVisibleFrame(vf);
     CGFloat bannerH = self.axTrusted ? 0.0 : 32.0;
     CGFloat totalH = keyAreaH + bannerH;
 
@@ -984,6 +1495,14 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
     self.keyView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     self.keyView.axTrusted = self.axTrusted;
     self.panel.contentView = self.keyView;
+
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    self.longPressRightClickEnabled = [ud objectForKey:kDefaultsLpRightKey] ? [ud boolForKey:kDefaultsLpRightKey] : YES;
+    self.keyView.longPressRightClickEnabled = self.longPressRightClickEnabled;
+    self.trackpadSensLevel = [ud objectForKey:kDefaultsSensLevelKey] ? [ud integerForKey:kDefaultsSensLevelKey] : 1;
+    self.trackpadSensLevel = MAX(0, MIN(2, self.trackpadSensLevel));
+    self.keyView.sensLevel = self.trackpadSensLevel;
+    [self setTrackpadMode:[ud boolForKey:kDefaultsTrackpadKey]];
 
     [self setupStatusItem];
     [self registerHotKey];
@@ -1019,7 +1538,7 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
     if (!s) return;
     NSRect vf = s.visibleFrame;
     CGFloat oldBannerH = self.keyView.bannerHeight;
-    CGFloat keyAreaH = round(MIN(370.0, MAX(260.0, vf.size.height * 0.37)));
+    CGFloat keyAreaH = KeyAreaHeightForVisibleFrame(vf);
     CGFloat newH = keyAreaH + oldBannerH;
     NSRect nf = NSMakeRect(NSMinX(vf), NSMinY(vf), vf.size.width, newH);
     [self.panel setFrame:nf display:YES];
@@ -1076,6 +1595,17 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
     [menu addItem:pinItem];
 
     [menu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *tpItem = [[NSMenuItem alloc] initWithTitle:@"虚拟触控板模式（键盘/触控板切换）" action:@selector(toggleTrackpadMode) keyEquivalent:@""];
+    tpItem.target = self;
+    tpItem.state = self.trackpadMode ? NSControlStateValueOn : NSControlStateValueOff;
+    [menu addItem:tpItem];
+
+    NSMenuItem *lpItem = [[NSMenuItem alloc] initWithTitle:@"长按屏幕呼出右键（0.55s 不动）" action:@selector(toggleLongPressRightClick) keyEquivalent:@""];
+    lpItem.target = self;
+    lpItem.state = self.longPressRightClickEnabled ? NSControlStateValueOn : NSControlStateValueOff;
+    [menu addItem:lpItem];
+
+    [menu addItem:[NSMenuItem separatorItem]];
 
     NSString *axStatus = self.axTrusted ? @"辅助功能权限：已授权 ✓" : @"辅助功能权限：未授权（点击去开启）";
     NSMenuItem *axItem = [[NSMenuItem alloc] initWithTitle:axStatus action:@selector(requestAccessibilityAndOpenSettings) keyEquivalent:@""];
@@ -1113,6 +1643,8 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
 }
 
 - (void)quitApp {
+    [self releaseDragLockIfNeeded];
+    [self teardownLeftMouseTap];
     [NSApp terminate:nil];
 }
 
@@ -1169,21 +1701,88 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
                                                  name:NSApplicationDidChangeScreenParametersNotification
                                                object:nil];
 
-    // Global mouse-down monitor lets users re-tap an already-focused text field to bring the keyboard back
-    // (AX does not fire kAXFocusedUIElementChanged when re-tapping an already focused field).
+    [self setupLeftMouseTapOrMonitor];
+}
+
+- (void)noteExternalLeftMouseDown {
     __weak AppDelegate *weakSelf = self;
-    [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown handler:^(NSEvent *event) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.14 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        AppDelegate *s = weakSelf;
+        if (!s) return;
+        if (s.suppressedEl != NULL) {
+            [s clearSuppressedElement];
+            [s refreshAutoVisibility];
+        }
+    });
+}
+
+- (void)setupLeftMouseTapOrMonitor {
+    if (self.eventTapPort || self.passiveMouseMonitor) return;
+
+    CGEventMask mask = CGEventMaskBit(kCGEventLeftMouseDown) | CGEventMaskBit(kCGEventLeftMouseUp) | CGEventMaskBit(kCGEventLeftMouseDragged);
+    if (self.axTrusted || AXIsProcessTrusted()) {
+        CFMachPortRef port = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
+                                               mask, LongPressRightClickTapCallback, (__bridge void *)self);
+        if (port) {
+            CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0);
+            if (src) {
+                CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes);
+                CGEventTapEnable(port, true);
+                self.eventTapPort = port;
+                self.eventTapSource = src;
+                NSLog(@"NT01Keyboard: active CGEventTap installed for long-press right click.");
+                return;
+            }
+            CFRelease(port);
+        }
+        NSLog(@"NT01Keyboard: CGEventTap creation failed; falling back to passive NSEvent monitor.");
+    }
+
+    __weak AppDelegate *weakSelf = self;
+    NSEventMask em = NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskLeftMouseDragged;
+    self.passiveMouseMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:em handler:^(NSEvent *event) {
         AppDelegate *s = weakSelf;
         if (!s || !s.panel) return;
         NSPoint loc = [NSEvent mouseLocation];
         if (NSPointInRect(loc, s.panel.frame)) return;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.14 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (s-> _suppressedEl != NULL) {
-                [s clearSuppressedElement];
-                [s refreshAutoVisibility];
-            }
-        });
+        CGPoint q = event.CGEvent ? CGEventGetLocation(event.CGEvent) : [s quartzPointFromAppKit:loc];
+        if (event.type == NSEventTypeLeftMouseDown) {
+            [s noteExternalLeftMouseDown];
+            [s lpHandleMouseDownAtQuartz:q];
+        } else if (event.type == NSEventTypeLeftMouseDragged) {
+            [s lpHandleMouseDraggedToQuartz:q];
+        } else if (event.type == NSEventTypeLeftMouseUp) {
+            [s lpHandleMouseUpAtQuartz:q];
+        }
     }];
+}
+
+- (void)teardownLeftMouseTap {
+    [self.lpTimer invalidate];
+    self.lpTimer = nil;
+    self.lpTracking = NO;
+    if (self.lpRightDownPosted) {
+        CGPoint p = [self currentQuartzMouseLocation];
+        if (!self.eventSource) self.eventSource = CGEventSourceCreate(kCGEventSourceStatePrivate);
+        CGEventRef up = CGEventCreateMouseEvent(self.eventSource, kCGEventRightMouseUp, p, kCGMouseButtonRight);
+        TagSyntheticMouseEvent(up);
+        if (up) { CGEventPost(kCGSessionEventTap, up); CFRelease(up); }
+        self.lpRightDownPosted = NO;
+    }
+    if (self.eventTapSource) {
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), self.eventTapSource, kCFRunLoopCommonModes);
+        CFRelease(self.eventTapSource);
+        self.eventTapSource = NULL;
+    }
+    if (self.eventTapPort) {
+        CGEventTapEnable(self.eventTapPort, false);
+        CFRelease(self.eventTapPort);
+        self.eventTapPort = NULL;
+    }
+    if (self.passiveMouseMonitor) {
+        [NSEvent removeMonitor:self.passiveMouseMonitor];
+        self.passiveMouseMonitor = nil;
+    }
 }
 
 - (void)onWorkspaceActivation:(NSNotification *)n {
@@ -1310,7 +1909,14 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
     if (trusted != self.axTrusted) {
         self.axTrusted = trusted;
         self.keyView.axTrusted = trusted;
-        if (trusted) [self ensureAXObserverOnFrontmostApp];
+        if (trusted) {
+            [self ensureAXObserverOnFrontmostApp];
+            if (!self.eventTapPort && self.passiveMouseMonitor) {
+                [NSEvent removeMonitor:self.passiveMouseMonitor];
+                self.passiveMouseMonitor = nil;
+            }
+            [self setupLeftMouseTapOrMonitor];
+        }
         [self rebuildMenu];
         [self positionPanelOnScreen];
         [self.keyView setNeedsDisplay:YES];
@@ -1350,12 +1956,14 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
         self.panel.alphaValue = 1.0;
         [self.panel orderFrontRegardless];
     } else {
+        [self releaseDragLockIfNeeded];
         [self.panel orderOut:nil];
     }
     [self rebuildMenu];
 }
 
 - (void)dismissKeyboard {
+    [self releaseDragLockIfNeeded];
     if (self.modePinned) {
         self.userHiddenManual = YES;
     } else if (self.axTrusted) {
@@ -1372,6 +1980,7 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
 
 - (void)toggleFromExternalTrigger {
     if (self.panel.isVisible) {
+        [self releaseDragLockIfNeeded];
         // Toggle hides via pinned manual hide so auto-poll doesn't immediately undo it.
         if (!self.modePinned) {
             self.modePinned = YES;
@@ -1549,6 +2158,216 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
     [self postUnicodeString:text];
 }
 
+#pragma mark - Trackpad & Long-press Right Click (0.2b)
+
+- (void)setTrackpadMode:(BOOL)on {
+    if (!on) [self releaseDragLockIfNeeded];
+    _trackpadMode = on;
+    [[NSUserDefaults standardUserDefaults] setBool:on forKey:kDefaultsTrackpadKey];
+    self.keyView.trackpadMode = on;
+    [self rebuildMenu];
+}
+
+- (void)toggleTrackpadMode {
+    [self setTrackpadMode:!self.trackpadMode];
+}
+
+- (void)setLongPressRightClickEnabled:(BOOL)on {
+    _longPressRightClickEnabled = on;
+    [[NSUserDefaults standardUserDefaults] setBool:on forKey:kDefaultsLpRightKey];
+    if (!on) {
+        [self.lpTimer invalidate];
+        self.lpTimer = nil;
+        self.lpTracking = NO;
+        if (self.lpRightDownPosted) {
+            CGPoint p = [self currentQuartzMouseLocation];
+            if (!self.eventSource) self.eventSource = CGEventSourceCreate(kCGEventSourceStatePrivate);
+            CGEventRef up = CGEventCreateMouseEvent(self.eventSource, kCGEventRightMouseUp, p, kCGMouseButtonRight);
+            TagSyntheticMouseEvent(up);
+            if (up) { CGEventPost(kCGSessionEventTap, up); CFRelease(up); }
+            self.lpRightDownPosted = NO;
+        }
+    }
+    self.keyView.longPressRightClickEnabled = on;
+    [self rebuildMenu];
+}
+
+- (void)toggleLongPressRightClick {
+    [self setLongPressRightClickEnabled:!self.longPressRightClickEnabled];
+}
+
+- (CGFloat)primaryScreenQuartzHeight {
+    NSScreen *mainS = NSScreen.screens.firstObject ?: [NSScreen mainScreen];
+    return mainS ? NSMaxY(mainS.frame) : 900.0;
+}
+
+- (CGPoint)quartzPointFromAppKit:(NSPoint)p {
+    return CGPointMake(p.x, [self primaryScreenQuartzHeight] - p.y);
+}
+
+- (NSPoint)appKitPointFromQuartz:(CGPoint)q {
+    return NSMakePoint(q.x, [self primaryScreenQuartzHeight] - q.y);
+}
+
+- (NSRect)quartzUnionScreenBounds {
+    CGFloat H = [self primaryScreenQuartzHeight];
+    NSRect u = NSZeroRect;
+    for (NSScreen *s in NSScreen.screens) {
+        NSRect r = s.frame;
+        NSRect rq = NSMakeRect(NSMinX(r), H - NSMaxY(r), r.size.width, r.size.height);
+        u = NSIsEmptyRect(u) ? rq : NSUnionRect(u, rq);
+    }
+    return NSIsEmptyRect(u) ? NSMakeRect(0, 0, 1440, 900) : u;
+}
+
+- (CGPoint)currentQuartzMouseLocation {
+    CGEventRef ev = CGEventCreate(NULL);
+    CGPoint p = ev ? CGEventGetLocation(ev) : CGPointMake(0, 0);
+    if (ev) CFRelease(ev);
+    return p;
+}
+
+- (void)trackpadBeginContact {
+    self.tpCursorQuartz = [self currentQuartzMouseLocation];
+    self.tpInContact = YES;
+}
+
+- (void)trackpadEndContact {
+    self.tpInContact = NO;
+}
+
+- (void)trackpadMoveByDeltaX:(CGFloat)dx deltaY:(CGFloat)dy {
+    if (!self.eventSource) self.eventSource = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    CGPoint cur = self.tpInContact ? self.tpCursorQuartz : [self currentQuartzMouseLocation];
+    CGPoint next = CGPointMake(cur.x + dx, cur.y + dy);
+    NSRect ub = [self quartzUnionScreenBounds];
+    next.x = MAX(NSMinX(ub) + 1.0, MIN(NSMaxX(ub) - 2.0, next.x));
+    next.y = MAX(NSMinY(ub) + 1.0, MIN(NSMaxY(ub) - 2.0, next.y));
+    self.tpCursorQuartz = next;
+
+    CGEventType type = (self.dragLocked || self.syntheticLeftDown) ? kCGEventLeftMouseDragged : kCGEventMouseMoved;
+    CGEventRef ev = CGEventCreateMouseEvent(self.eventSource, type, next, kCGMouseButtonLeft);
+    TagSyntheticMouseEvent(ev);
+    if (ev) { CGEventPost(kCGSessionEventTap, ev); CFRelease(ev); }
+    self.statMouseMoves++;
+}
+
+- (void)trackpadClickLeft {
+    [self releaseDragLockIfNeeded];
+    self.tpInContact = NO;
+    if (!self.eventSource) self.eventSource = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    CGPoint p = [self currentQuartzMouseLocation];
+    CGEventRef down = CGEventCreateMouseEvent(self.eventSource, kCGEventLeftMouseDown, p, kCGMouseButtonLeft);
+    CGEventRef up = CGEventCreateMouseEvent(self.eventSource, kCGEventLeftMouseUp, p, kCGMouseButtonLeft);
+    TagSyntheticMouseEvent(down);
+    TagSyntheticMouseEvent(up);
+    if (down) { CGEventPost(kCGSessionEventTap, down); CFRelease(down); }
+    usleep(15000);
+    if (up) { CGEventPost(kCGSessionEventTap, up); CFRelease(up); }
+    self.statLeftClicks++;
+}
+
+- (void)trackpadClickRight {
+    [self releaseDragLockIfNeeded];
+    self.tpInContact = NO;
+    if (!self.eventSource) self.eventSource = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    CGPoint p = [self currentQuartzMouseLocation];
+    CGEventRef down = CGEventCreateMouseEvent(self.eventSource, kCGEventRightMouseDown, p, kCGMouseButtonRight);
+    CGEventRef up = CGEventCreateMouseEvent(self.eventSource, kCGEventRightMouseUp, p, kCGMouseButtonRight);
+    TagSyntheticMouseEvent(down);
+    TagSyntheticMouseEvent(up);
+    if (down) { CGEventPost(kCGSessionEventTap, down); CFRelease(down); }
+    usleep(18000);
+    if (up) { CGEventPost(kCGSessionEventTap, up); CFRelease(up); }
+    self.statRightClicks++;
+}
+
+- (void)toggleTrackpadDragLock {
+    if (self.dragLocked || self.syntheticLeftDown) {
+        [self releaseDragLockIfNeeded];
+        return;
+    }
+    if (!self.eventSource) self.eventSource = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    CGPoint p = [self currentQuartzMouseLocation];
+    CGEventRef down = CGEventCreateMouseEvent(self.eventSource, kCGEventLeftMouseDown, p, kCGMouseButtonLeft);
+    TagSyntheticMouseEvent(down);
+    if (down) { CGEventPost(kCGSessionEventTap, down); CFRelease(down); }
+    self.syntheticLeftDown = YES;
+    self.dragLocked = YES;
+    self.keyView.dragLocked = YES;
+}
+
+- (void)releaseDragLockIfNeeded {
+    if (self.syntheticLeftDown) {
+        if (!self.eventSource) self.eventSource = CGEventSourceCreate(kCGEventSourceStatePrivate);
+        CGPoint p = [self currentQuartzMouseLocation];
+        CGEventRef up = CGEventCreateMouseEvent(self.eventSource, kCGEventLeftMouseUp, p, kCGMouseButtonLeft);
+        TagSyntheticMouseEvent(up);
+        if (up) { CGEventPost(kCGSessionEventTap, up); CFRelease(up); }
+        self.syntheticLeftDown = NO;
+    }
+    BOOL had = self.dragLocked;
+    self.dragLocked = NO;
+    if (self.keyView && (self.keyView.dragLocked || had)) self.keyView.dragLocked = NO;
+}
+
+- (void)cycleTrackpadSensitivity {
+    self.trackpadSensLevel = (self.trackpadSensLevel + 1) % 3;
+    [[NSUserDefaults standardUserDefaults] setInteger:self.trackpadSensLevel forKey:kDefaultsSensLevelKey];
+    self.keyView.sensLevel = self.trackpadSensLevel;
+}
+
+- (void)lpHandleMouseDownAtQuartz:(CGPoint)q {
+    if (self.panel && NSPointInRect([self appKitPointFromQuartz:q], self.panel.frame)) return;
+    if (!self.longPressRightClickEnabled) return;
+    [self.lpTimer invalidate];
+    self.lpTracking = YES;
+    self.lpStartQuartz = q;
+    self.lpStartTime = [NSDate timeIntervalSinceReferenceDate];
+
+    __weak AppDelegate *ws = self;
+    NSTimer *t = [NSTimer timerWithTimeInterval:kLongPressRightDelay repeats:NO block:^(NSTimer *timer) {
+        AppDelegate *s = ws;
+        s.lpTimer = nil;
+        if (!s || !s.lpTracking || !s.longPressRightClickEnabled) return;
+        if ([NSDate timeIntervalSinceReferenceDate] - s.lpStartTime < kLongPressRightDelay - 0.02) return;
+        s.lpTracking = NO;
+        if (!s.eventSource) s.eventSource = CGEventSourceCreate(kCGEventSourceStatePrivate);
+        CGEventRef down = CGEventCreateMouseEvent(s.eventSource, kCGEventRightMouseDown, s.lpStartQuartz, kCGMouseButtonRight);
+        TagSyntheticMouseEvent(down);
+        if (down) { CGEventPost(kCGSessionEventTap, down); CFRelease(down); }
+        s.lpRightDownPosted = YES;
+        s.statLongPressRightClicks++;
+    }];
+    self.lpTimer = t;
+    [[NSRunLoop mainRunLoop] addTimer:t forMode:NSRunLoopCommonModes];
+}
+
+- (void)lpHandleMouseDraggedToQuartz:(CGPoint)q {
+    if (!self.lpTracking) return;
+    CGFloat dx = q.x - self.lpStartQuartz.x;
+    CGFloat dy = q.y - self.lpStartQuartz.y;
+    if (hypot(dx, dy) > kLongPressMoveTolerance) {
+        self.lpTracking = NO;
+        self.statLongPressCancelMoves++;
+        [self.lpTimer invalidate];
+        self.lpTimer = nil;
+    }
+}
+
+- (void)lpHandleMouseUpAtQuartz:(CGPoint)q {
+    [self.lpTimer invalidate];
+    self.lpTimer = nil;
+    self.lpTracking = NO;
+    if (self.lpRightDownPosted) {
+        if (!self.eventSource) self.eventSource = CGEventSourceCreate(kCGEventSourceStatePrivate);
+        CGEventRef up = CGEventCreateMouseEvent(self.eventSource, kCGEventRightMouseUp, q, kCGMouseButtonRight);
+        TagSyntheticMouseEvent(up);
+        if (up) { CGEventPost(kCGSessionEventTap, up); CFRelease(up); }
+        self.lpRightDownPosted = NO;
+    }
+}
+
 #pragma mark - Key Action Execution
 
 - (void)lockShiftCaps {
@@ -1618,6 +2437,21 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
         case KKeyDismiss:
             [self dismissKeyboard];
             break;
+        case KKeyTpKeyboard:
+            [self setTrackpadMode:NO];
+            break;
+        case KKeyTpLeftClick:
+            [self trackpadClickLeft];
+            break;
+        case KKeyTpDragLock:
+            [self toggleTrackpadDragLock];
+            break;
+        case KKeyTpRightClick:
+            [self trackpadClickRight];
+            break;
+        case KKeyTpSensitivity:
+            [self cycleTrackpadSensitivity];
+            break;
         default:
             break;
     }
@@ -1635,6 +2469,8 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
 #pragma mark - CLI Self-Test & Offscreen Rendering
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
+    [self releaseDragLockIfNeeded];
+    [self teardownLeftMouseTap];
     if (self.appObserver) {
         CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(self.appObserver), kCFRunLoopCommonModes);
         CFRelease(self.appObserver);
@@ -1695,6 +2531,34 @@ typedef void (^KTestStep)(void (^next)(void));
 }
 @end
 
+static NSInteger gCtxMouseDown = 0;
+static NSInteger gCtxMouseUp = 0;
+static NSInteger gCtxRightDown = 0;
+static NSInteger gCtxRightUp = 0;
+static NSInteger gCtxDragged = 0;
+
+@interface KContextTestView : NSView
+@end
+@implementation KContextTestView
+- (BOOL)acceptsFirstResponder { return YES; }
+- (void)mouseDown:(NSEvent *)event { gCtxMouseDown++; }
+- (void)mouseUp:(NSEvent *)event { gCtxMouseUp++; }
+- (void)rightMouseDown:(NSEvent *)event { gCtxRightDown++; }
+- (void)rightMouseUp:(NSEvent *)event { gCtxRightUp++; }
+- (void)mouseDragged:(NSEvent *)event { gCtxDragged++; }
+@end
+
+static void PostFakeHardwareLeft(CGEventSourceRef src, CGEventType type, CGPoint pt) {
+    CGEventRef ev = CGEventCreateMouseEvent(src, type, pt, kCGMouseButtonLeft);
+    if (ev) { CGEventPost(kCGSessionEventTap, ev); CFRelease(ev); }
+}
+
+static void WarpCursorToQuartz(CGPoint pt) {
+    CGWarpMouseCursorPosition(pt);
+    CGEventRef mv = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+    if (mv) { CGEventPost(kCGSessionEventTap, mv); CFRelease(mv); }
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         NSString *renderPrefix = nil;
@@ -1719,7 +2583,7 @@ int main(int argc, const char *argv[]) {
             AppDelegate *d = [AppDelegate new];
             NSRect vf = screen ? screen.visibleFrame : NSMakeRect(0, 73, 1440, 782);
             CGFloat bottomBarPt = MAX(0.0, NSMinY(vf) - NSMinY(sf));
-            NSRect panelRect = NSMakeRect(NSMinX(vf), NSMinY(vf), vf.size.width, round(MIN(370.0, MAX(260.0, vf.size.height * 0.37))));
+            NSRect panelRect = NSMakeRect(NSMinX(vf), NSMinY(vf), vf.size.width, KeyAreaHeightForVisibleFrame(vf));
             KeyboardView *kv = [[KeyboardView alloc] initWithFrame:NSMakeRect(0, 0, panelRect.size.width, panelRect.size.height) owner:d];
             kv.axTrusted = YES; // Render clean keyboard layout without banner (and also render banner version if desired).
             [kv layoutKeys];
@@ -1795,6 +2659,18 @@ int main(int argc, const char *argv[]) {
             NSData *compPNG = [comp representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
             [compPNG writeToFile:[renderPrefix stringByAppendingString:@"_composite.png"] atomically:YES];
 
+            // Virtual trackpad mode preview.
+            d.keyView = kv;
+            [d setTrackpadMode:YES];
+            [kv setTrackpadMode:YES];
+            [kv layoutKeys];
+            NSData *pngTp = RenderViewPNG(kv, kv.bounds);
+            [pngTp writeToFile:[renderPrefix stringByAppendingString:@"_trackpad.png"] atomically:YES];
+
+            kv.dragLocked = YES;
+            NSData *pngTpDrag = RenderViewPNG(kv, kv.bounds);
+            [pngTpDrag writeToFile:[renderPrefix stringByAppendingString:@"_trackpad_drag.png"] atomically:YES];
+
             NSLog(@"Rendered keyboard previews to prefix %@", renderPrefix);
             return 0;
         }
@@ -1849,6 +2725,14 @@ int main(int argc, const char *argv[]) {
             runner.steps = [NSMutableArray array];
             __block NSWindow *tw = nil;
             __block NSTextField *tf = nil;
+            __block KContextTestView *cv = nil;
+            __block CGPoint savedCursor = CGPointMake(0, 0);
+            __block CGPoint cvQuartz = CGPointMake(0, 0);
+            __block CGPoint cvDragQuartz = CGPointMake(0, 0);
+            __block NSInteger beforeG1 = 0;
+            __block NSInteger beforeG2 = 0;
+            __block NSInteger beforeG3 = 0;
+            __block NSInteger beforeG4 = 0;
             __block NSString *startTIS = nil;
             __block BOOL startZH = NO;
 
@@ -1882,14 +2766,16 @@ int main(int argc, const char *argv[]) {
             // Step 3: open focused test window & panel non-stealing
             [runner.steps addObject:^(void (^next)(void)) {
                 NSRect sr = [d targetScreen].visibleFrame;
-                NSRect wr = NSMakeRect(NSMidX(sr) - 200, NSMidY(sr) - 20, 460, 140);
+                NSRect wr = NSMakeRect(NSMidX(sr) - 230, NSMaxY(sr) - 235, 460, 190);
                 tw = [[NSWindow alloc] initWithContentRect:wr
                                                  styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
                                                    backing:NSBackingStoreBuffered defer:NO];
                 tw.title = @"NT01 Keyboard SelfTest";
-                tf = [[NSTextField alloc] initWithFrame:NSMakeRect(16, 45, 428, 44)];
+                tf = [[NSTextField alloc] initWithFrame:NSMakeRect(16, 128, 428, 40)];
                 tf.stringValue = @"";
                 [[tw contentView] addSubview:tf];
+                cv = [[KContextTestView alloc] initWithFrame:NSMakeRect(16, 20, 428, 96)];
+                [[tw contentView] addSubview:cv];
                 [tw makeKeyAndOrderFront:nil];
                 [app activateIgnoringOtherApps:YES];
                 [tw makeFirstResponder:tf];
@@ -2021,7 +2907,317 @@ int main(int argc, const char *argv[]) {
                 });
             }];
 
+            // Step 6: 0.2b trackpad layout & pill geometry
+            [runner.steps addObject:^(void (^next)(void)) {
+                [d selectPinnedMode];
+                [d setTrackpadMode:YES];
+                [d positionPanelOnScreen];
+                [d.panel orderFrontRegardless];
+                KeyboardView *kv = d.keyView;
+                [kv layoutKeys];
+
+                BOOL modeOK = (d.trackpadMode && kv.trackpadMode && kv.rows.count == 1);
+                check(@"trackpad_mode_switch_rows", modeOK,
+                      [NSString stringWithFormat:@"mode=%d viewMode=%d rows=%lu", d.trackpadMode, kv.trackpadMode, (unsigned long)kv.rows.count]);
+
+                BOOL w13 = YES, inside = YES, noOv = YES, clearOfPad = YES;
+                CGFloat padBottomInFlipped = NSMaxY(kv.tpPadFrame);
+                for (NSArray<KKey *> *r in kv.rows) {
+                    CGFloat sum = 0;
+                    for (NSUInteger i = 0; i < r.count; i++) {
+                        KKey *k = r[i];
+                        sum += k.weight;
+                        if (NSMinX(k.frame) < -0.5 || NSMaxX(k.frame) > NSWidth(kv.bounds) + 0.5 ||
+                            NSMinY(k.frame) < -0.5 || NSMaxY(k.frame) > NSHeight(kv.bounds) + 0.5) inside = NO;
+                        if (NSMinY(k.frame) < padBottomInFlipped - 0.5) clearOfPad = NO;
+                        for (NSUInteger j = i + 1; j < r.count; j++) {
+                            if (NSIntersectsRect(k.frame, r[j].frame)) noOv = NO;
+                        }
+                    }
+                    if (fabs(sum - 13.0) > 0.02) w13 = NO;
+                }
+                BOOL padSizeOK = (NSWidth(kv.tpPadFrame) > 800 && NSHeight(kv.tpPadFrame) > 80);
+                check(@"trackpad_bottom_row_13u_and_pad_clear", w13 && inside && noOv && clearOfPad && padSizeOK,
+                      [NSString stringWithFormat:@"w13=%d inside=%d noOv=%d clear=%d pad=%@ bottomRow=%@",
+                       w13, inside, noOv, clearOfPad, NSStringFromRect(kv.tpPadFrame),
+                       NSStringFromRect(((KKey *)kv.rows.firstObject.firstObject).frame)]);
+
+                BOOL pillsOK = (!NSIsEmptyRect(kv.pillLongPressFrame) && !NSIsEmptyRect(kv.pillModeFrame) &&
+                                !NSIntersectsRect(kv.pillLongPressFrame, kv.pillModeFrame) &&
+                                NSMinY(kv.pillLongPressFrame) >= [kv bannerHeight] + 8.0 - 0.5 &&
+                                NSMaxY(kv.pillLongPressFrame) <= NSMinY(kv.tpPadFrame) + 0.5);
+                check(@"trackpad_pills_non_overlap", pillsOK,
+                      [NSString stringWithFormat:@"lpPill=%@ modePill=%@", NSStringFromRect(kv.pillLongPressFrame), NSStringFromRect(kv.pillModeFrame)]);
+
+                // Toggle via top-right pill click simulation.
+                NSPoint modePillCenter = NSMakePoint(NSMidX(kv.pillModeFrame), NSMidY(kv.pillModeFrame));
+                [kv pointerBeganAt:modePillCenter];
+                [kv pointerEndedAt:modePillCenter cancelled:NO];
+                BOOL backToKeyboard = (!d.trackpadMode && !kv.trackpadMode && kv.rows.count == 4);
+                // And toggle back into trackpad via bottom-less pill (need top-right pill in keyboard mode).
+                NSPoint modePillCenter2 = NSMakePoint(NSMidX(kv.pillModeFrame), NSMidY(kv.pillModeFrame));
+                [kv pointerBeganAt:modePillCenter2];
+                [kv pointerEndedAt:modePillCenter2 cancelled:NO];
+                BOOL backToTrackpad = (d.trackpadMode && kv.trackpadMode);
+                check(@"trackpad_top_pill_roundtrip", backToKeyboard && backToTrackpad,
+                      [NSString stringWithFormat:@"backToKeyboard=%d backToTrackpad=%d", backToKeyboard, backToTrackpad]);
+                next();
+            }];
+
+            // Step 7: trackpad relative cursor move, screen clamp, tap left, slide-off cancel
+            [runner.steps addObject:^(void (^next)(void)) {
+                d.trackpadSensLevel = 1; // 1.3x standard
+                d.keyView.sensLevel = 1;
+                [tw makeKeyAndOrderFront:nil];
+                [app activateIgnoringOtherApps:YES];
+                [d.panel orderFrontRegardless];
+
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    KeyboardView *kv = d.keyView;
+                    [kv layoutKeys];
+                        cvCenterAppKit.x += 214.0;
+                    cvCenterAppKit.y += 48.0;
+                    cvQuartz = [d quartzPointFromAppKit:cvCenterAppKit];
+                    savedCursor = [d currentQuartzMouseLocation];
+                    WarpCursorToQuartz(cvQuartz);
+
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        CGPoint beforeMove = [d currentQuartzMouseLocation];
+                        NSUInteger m0 = d.statMouseMoves;
+                        NSPoint c = NSMakePoint(NSMidX(kv.tpPadFrame), NSMidY(kv.tpPadFrame));
+                        [kv pointerBeganAt:c];
+                        [kv pointerMovedTo:NSMakePoint(c.x + 40.0, c.y + 25.0)];
+                        CGPoint afterMove = [d currentQuartzMouseLocation];
+                        [kv pointerEndedAt:NSMakePoint(c.x + 40.0, c.y + 25.0) cancelled:YES];
+
+                        CGFloat expDx = 40.0 * 1.3, expDy = 25.0 * 1.3;
+                        CGFloat realDx = afterMove.x - beforeMove.x, realDy = afterMove.y - beforeMove.y;
+                        BOOL moveOK = (d.statMouseMoves > m0 && fabs(realDx - expDx) <= 8.0 && fabs(realDy - expDy) <= 8.0);
+                        check(@"trackpad_relative_cursor_move", moveOK,
+                              [NSString stringWithFormat:@"expected delta (%.1f, %.1f), got (%.1f, %.1f)", expDx, expDy, realDx, realDy]);
+
+                        // Screen bounds clamp.
+                        [d trackpadMoveByDeltaX:999999.0 deltaY:-999999.0];
+                        CGPoint clamped = [d currentQuartzMouseLocation];
+                        NSRect ub = [d quartzUnionScreenBounds];
+                        BOOL inBounds = (clamped.x >= NSMinX(ub) && clamped.x <= NSMaxX(ub) &&
+                                         clamped.y >= NSMinY(ub) && clamped.y <= NSMaxY(ub));
+                        check(@"trackpad_cursor_clamped_to_screen", inBounds,
+                              [NSString stringWithFormat:@"clamped=(%.1f,%.1f) bounds=%@", clamped.x, clamped.y, NSStringFromRect(ub)]);
+                        WarpCursorToQuartz(cvQuartz);
+
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                            // Clean tap on trackpad fires left click once.
+                            NSInteger st0 = (NSInteger)d.statLeftClicks;
+                            beforeG1 = gCtxMouseDown;
+                            beforeG2 = gCtxMouseUp;
+                            [kv pointerBeganAt:c];
+                            [kv pointerEndedAt:c cancelled:NO];
+                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.30 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                check(@"trackpad_tap_clicks_left_once",
+                                      ((NSInteger)d.statLeftClicks == st0 + 1) && gCtxMouseDown == beforeG1 + 1 && gCtxMouseUp == beforeG2 + 1,
+                                      [NSString stringWithFormat:@"statDelta=%ld viewDownDelta=%ld viewUpDelta=%ld",
+                                       (long)((NSInteger)d.statLeftClicks - st0), (long)(gCtxMouseDown - beforeG1), (long)(gCtxMouseUp - beforeG2)]);
+
+                                // Slide beyond threshold cancels tap click.
+                                WarpCursorToQuartz(cvQuartz);
+                                NSInteger st1 = (NSInteger)d.statLeftClicks;
+                                NSInteger gd0 = gCtxMouseDown;
+                                [kv pointerBeganAt:c];
+                                [kv pointerMovedTo:NSMakePoint(c.x + 60.0, c.y)];
+                                [kv pointerEndedAt:NSMakePoint(c.x + 60.0, c.y) cancelled:NO];
+                                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                    check(@"trackpad_slide_off_no_click",
+                                          (NSInteger)d.statLeftClicks == st1 && gCtxMouseDown == gd0,
+                                          [NSString stringWithFormat:@"statDelta=%ld viewDownDelta=%ld",
+                                           (long)((NSInteger)d.statLeftClicks - st1), (long)(gCtxMouseDown - gd0)]);
+                                    next();
+                                });
+                            });
+                        });
+                    });
+                });
+            }];
+
+            // Step 8: drag lock engages, moves, releases, and auto-releases on dismiss
+            [runner.steps addObject:^(void (^next)(void)) {
+                KeyboardView *kv = d.keyView;
+                KKey *dragKey = nil, *kbKey = nil, *sensKey = nil, *rightKey = nil;
+                for (KKey *k in kv.rows.firstObject) {
+                    if (k.kind == KKeyTpDragLock) dragKey = k;
+                    if (k.kind == KKeyTpKeyboard) kbKey = k;
+                    if (k.kind == KKeyTpSensitivity) sensKey = k;
+                    if (k.kind == KKeyTpRightClick) rightKey = k;
+                }
+                WarpCursorToQuartz(cvQuartz);
+                beforeG1 = gCtxMouseDown;
+                beforeG2 = gCtxMouseUp;
+                [d fireKey:dragKey];
+                BOOL engaged = (d.dragLocked && d.syntheticLeftDown && kv.dragLocked);
+
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    // Move cursor on trackpad during drag lock (should emit LeftMouseDragged without moving cursor out of cv).
+                    NSPoint c = NSMakePoint(NSMidX(kv.tpPadFrame), NSMidY(kv.tpPadFrame));
+                    [kv pointerBeganAt:c];
+                    [kv pointerMovedTo:NSMakePoint(c.x + 20.0, c.y)];
+                    [kv pointerEndedAt:NSMakePoint(c.x + 20.0, c.y) cancelled:YES];
+
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.75 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        // Holding synthetic drag >0.55s must NOT trigger long-press right-click on our own synthetic events.
+                        BOOL stillClean = (d.dragLocked && !d.lpRightDownPosted && d.statLongPressRightClicks == 0);
+                        [d fireKey:dragKey];
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                            BOOL released = (!d.dragLocked && !d.syntheticLeftDown && !kv.dragLocked &&
+                                             gCtxMouseDown == beforeG1 + 1 && gCtxMouseUp == beforeG2 + 1);
+                            check(@"trackpad_drag_lock_engages_and_releases", engaged && stillClean && released,
+                                  [NSString stringWithFormat:@"engaged=%d cleanDuringHold=%d released=%d downDelta=%ld upDelta=%ld",
+                                   engaged, stillClean, released, (long)(gCtxMouseDown - beforeG1), (long)(gCtxMouseUp - beforeG2)]);
+
+                            // Auto-release when dismissing keyboard or leaving trackpad mode.
+                            WarpCursorToQuartz(cvQuartz);
+                            NSInteger mu0 = gCtxMouseUp;
+                            [d fireKey:dragKey];
+                            BOOL onAgain = d.syntheticLeftDown;
+                            [d dismissKeyboard];
+                            BOOL releasedByDismissSync = (!d.syntheticLeftDown && !d.dragLocked);
+                            __block BOOL releasedByDismiss = releasedByDismissSync;
+
+                            // Sensitivity cycle & bottom keys work.
+                            NSInteger s0 = d.trackpadSensLevel;
+                            [d fireKey:sensKey];
+                            BOOL sensCycled = (d.trackpadSensLevel == (s0 + 1) % 3 && kv.sensLevel == d.trackpadSensLevel);
+
+                            // Right-click button emits rightDown/rightUp to target view.
+                            [tw makeKeyAndOrderFront:nil];
+                            [d setTrackpadMode:YES];
+                            [d.panel orderFrontRegardless];
+                            WarpCursorToQuartz(cvQuartz);
+                            NSInteger rd0 = gCtxRightDown, ru0 = gCtxRightUp;
+                            [d fireKey:rightKey];
+                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                releasedByDismiss = (releasedByDismissSync && gCtxMouseUp == mu0 + 1);
+                                check(@"trackpad_dismiss_autoreleases_and_buttons_work",
+                                      onAgain && releasedByDismiss && sensCycled && gCtxRightDown == rd0 + 1 && gCtxRightUp == ru0 + 1,
+                                      [NSString stringWithFormat:@"onAgain=%d dismissRel=%d sensCycled=%d rightDelta=%ld/%ld",
+                                       onAgain, releasedByDismiss, sensCycled, (long)(gCtxRightDown - rd0), (long)(gCtxRightUp - ru0)]);
+                                // Return to keyboard via KKeyTpKeyboard button.
+                                [d setTrackpadMode:YES];
+                                [d fireKey:kbKey];
+                                check(@"trackpad_bottom_keyboard_button_returns", (!d.trackpadMode && !kv.trackpadMode && kv.rows.count == 4),
+                                      [NSString stringWithFormat:@"trackpadMode=%d rows=%lu", d.trackpadMode, (unsigned long)kv.rows.count]);
+                                // Restore keyboard visible for long-press tests (panel stays below tw).
+                                [d selectPinnedMode];
+                                [d refreshAutoVisibility];
+                                next();
+                            });
+                        });
+                    });
+                });
+            }];
+
+            // Step 9: Long-press right-click real pipeline through CGEventTap (also test two-finger synthetic helper via tapsBegan path)
+            [runner.steps addObject:^(void (^next)(void)) {
+                [d setLongPressRightClickEnabled:YES];
+                [d setTrackpadMode:NO];
+                [tw makeKeyAndOrderFront:nil];
+                [app activateIgnoringOtherApps:YES];
+                [d.panel orderFrontRegardless];
+                WarpCursorToQuartz(cvQuartz);
+
+                CGEventSourceRef hwSrc = CGEventSourceCreate(kCGEventSourceStateHIDSystem);
+                NSPoint cvAppKitMid = NSMakePoint(NSMidX([tw convertRectToScreen:[cv convertRect:cv.bounds toView:nil]]),
+                                                 NSMidY([tw convertRectToScreen:[cv convertRect:cv.bounds toView:nil]]));
+                CGPoint cvMidQ = [d quartzPointFromAppKit:cvAppKitMid];
+                BOOL outsidePanel = !NSPointInRect([d appKitPointFromQuartz:cvMidQ], d.panel.frame);
+                WarpCursorToQuartz(cvMidQ);
+                cvQuartz = cvMidQ;
+
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    // Sub-phase A: hold 0.75s -> rightDown fires, then physical leftUp swallowed by tap.
+                    NSInteger r0 = gCtxRightDown, ru0 = gCtxRightUp, mu0 = gCtxMouseUp;
+                    NSUInteger lp0 = d.statLongPressRightClicks;
+                    PostFakeHardwareLeft(hwSrc, kCGEventLeftMouseDown, cvMidQ);
+
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.75 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        BOOL rightDownBeforeLift = (gCtxRightDown == r0 + 1 && d.lpRightDownPosted);
+                        PostFakeHardwareLeft(hwSrc, kCGEventLeftMouseUp, cvMidQ);
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                            BOOL cleanAfterLift = (!d.lpRightDownPosted && gCtxRightUp >= ru0 + 1 && gCtxMouseUp == mu0);
+                            check(@"long_press_right_click_opens_and_swallows_lift",
+                                  outsidePanel && rightDownBeforeLift && cleanAfterLift && d.statLongPressRightClicks == lp0 + 1,
+                                  [NSString stringWithFormat:@"outside=%d downBeforeLift=%d cleanLift=%d rightDelta=%ld rightUpDelta=%ld leftUpDelta=%ld tapInstalled=%d",
+                                   outsidePanel, rightDownBeforeLift, cleanAfterLift, (long)(gCtxRightDown - r0),
+                                   (long)(gCtxRightUp - ru0), (long)(gCtxMouseUp - mu0), d.eventTapPort != NULL]);
+
+                            // Sub-phase B: quick normal click unaffected.
+                            NSInteger md1 = gCtxMouseDown, mu1 = gCtxMouseUp, r1 = gCtxRightDown;
+                            PostFakeHardwareLeft(hwSrc, kCGEventLeftMouseDown, cvMidQ);
+                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                PostFakeHardwareLeft(hwSrc, kCGEventLeftMouseUp, cvMidQ);
+                                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                    check(@"quick_click_passes_through_tap",
+                                          gCtxMouseDown == md1 + 1 && gCtxMouseUp == mu1 + 1 && gCtxRightDown == r1,
+                                          [NSString stringWithFormat:@"down=%ld up=%ld right=%ld",
+                                           (long)(gCtxMouseDown - md1), (long)(gCtxMouseUp - mu1), (long)(gCtxRightDown - r1)]);
+
+                                    // Sub-phase C: drag >12pt before 0.55s cancels long-press.
+                                    NSInteger r2 = gCtxRightDown;
+                                    NSUInteger c0 = d.statLongPressCancelMoves;
+                                    CGPoint dragEnd = CGPointMake(cvMidQ.x + 36.0, cvMidQ.y);
+                                    PostFakeHardwareLeft(hwSrc, kCGEventLeftMouseDown, cvMidQ);
+                                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                        PostFakeHardwareLeft(hwSrc, kCGEventLeftMouseDragged, dragEnd);
+                                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.58 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                            PostFakeHardwareLeft(hwSrc, kCGEventLeftMouseUp, dragEnd);
+                                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                                check(@"long_press_moved_cancels",
+                                                      gCtxRightDown == r2 && d.statLongPressCancelMoves >= (NSInteger)(c0 + 1) && !d.lpRightDownPosted,
+                                                      [NSString stringWithFormat:@"rightDelta=%ld cancelMovesDelta=%ld",
+                                                       (long)(gCtxRightDown - r2), (long)(d.statLongPressCancelMoves - c0)]);
+
+                                                // Sub-phase D: toggling switch OFF disables long-press; toggle back ON after.
+                                                WarpCursorToQuartz(cvMidQ);
+                                                [d setLongPressRightClickEnabled:NO];
+                                                NSInteger r3 = gCtxRightDown;
+                                                PostFakeHardwareLeft(hwSrc, kCGEventLeftMouseDown, cvMidQ);
+                                                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.68 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                                    PostFakeHardwareLeft(hwSrc, kCGEventLeftMouseUp, cvMidQ);
+                                                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                                        BOOL disabledOK = (gCtxRightDown == r3);
+                                                        [d setLongPressRightClickEnabled:YES];
+                                                        check(@"long_press_toggle_off_disables", disabledOK,
+                                                              [NSString stringWithFormat:@"rightDeltaWhileOff=%ld", (long)(gCtxRightDown - r3)]);
+                                                        if (hwSrc) CFRelease(hwSrc);
+                                                        WarpCursorToQuartz(savedCursor);
+                                                        next();
+                                                    });
+                                                });
+                                            });
+                                        });
+                                    });
+                                });
+                            });
+                        });
+                    });
+                });
+            }];
+
             runner.onDone = ^{
+                // Ensure clean persistent state for the LaunchAgent daemon after self-test.
+                [d releaseDragLockIfNeeded];
+                [d setLongPressRightClickEnabled:YES];
+                [d setTrackpadMode:NO];
+                [d selectAutoMode];
+                d.modePinned = NO;
+                d.userHiddenManual = NO;
+                d.trackpadSensLevel = 1;
+                d.keyView.sensLevel = 1;
+                NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+                [ud setBool:NO forKey:kDefaultsPinnedKey];
+                [ud setBool:NO forKey:kDefaultsTrackpadKey];
+                [ud setBool:YES forKey:kDefaultsLpRightKey];
+                [ud setInteger:1 forKey:kDefaultsSensLevelKey];
+                [ud synchronize];
                 WriteLog(selfTestLogPath, log, [NSString stringWithFormat:@"SUMMARY: %ld/%ld passed", (long)passed, (long)total]);
                 [NSApp terminate:nil];
             };
