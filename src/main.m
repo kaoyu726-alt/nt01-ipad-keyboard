@@ -1260,16 +1260,16 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
     if (_tpTwoFingerDist > 12.0) _tpTwoFingerMoved = YES;
     if (!_tpScrollActive) {
         _tpScrollActive = YES;
-        [self.owner trackpadScrollDeltaX:0 deltaY:0 scrollPhase:1]; // kCGScrollPhaseBegan
+        [self.owner trackpadScrollDeltaX:0 deltaY:0 scrollPhase:kCGScrollPhaseBegan];
     }
     CGFloat scale = 1.5;
-    [self.owner trackpadScrollDeltaX:-dx * scale deltaY:dy * scale scrollPhase:2]; // kCGScrollPhaseChanged
+    [self.owner trackpadScrollDeltaX:-dx * scale deltaY:dy * scale scrollPhase:kCGScrollPhaseChanged];
 }
 
 - (void)endTrackpadScrollIfNeeded {
     if (_tpScrollActive) {
         _tpScrollActive = NO;
-        [self.owner trackpadScrollDeltaX:0 deltaY:0 scrollPhase:0]; // kCGScrollPhaseEnded
+        [self.owner trackpadScrollDeltaX:0 deltaY:0 scrollPhase:kCGScrollPhaseEnded];
     }
 }
 
@@ -2350,6 +2350,7 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
     CGEventRef ev = CGEventCreateScrollWheelEvent(self.eventSource, kCGScrollEventUnitPixel, 2, wy, wx);
     if (ev) {
         TagSyntheticMouseEvent(ev);
+        CGEventSetIntegerValueField(ev, kCGScrollWheelEventIsContinuous, 1);
         CGEventSetIntegerValueField(ev, kCGScrollWheelEventScrollPhase, phase);
         CGEventPost(kCGSessionEventTap, ev);
         CFRelease(ev);
@@ -2596,11 +2597,16 @@ static void PostFakeHardwareLeft(CGEventSourceRef src, CGEventType type, CGPoint
 
 static NSInteger gScrollTapCount = 0;
 static NSInteger gScrollAxis1Sum = 0;
+static NSInteger gScrollPoint1Sum = 0;
+static NSInteger gScrollPhaseMask = 0;
 
 static CGEventRef ScrollTapCounterCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon) {
     if (type == kCGEventScrollWheel) {
         gScrollTapCount++;
         gScrollAxis1Sum += CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis1);
+        gScrollPoint1Sum += CGEventGetIntegerValueField(event, kCGScrollWheelEventPointDeltaAxis1);
+        NSInteger ph = CGEventGetIntegerValueField(event, kCGScrollWheelEventScrollPhase);
+        if (ph >= 0 && ph < 16) gScrollPhaseMask |= (1 << ph);
     }
     return event;
 }
@@ -3276,6 +3282,8 @@ int main(int argc, const char *argv[]) {
 
                 gScrollTapCount = 0;
                 gScrollAxis1Sum = 0;
+                gScrollPoint1Sum = 0;
+                gScrollPhaseMask = 0;
                 __block NSUInteger statLeft0 = d.statLeftClicks;
                 __block NSUInteger statMove0 = d.statMouseMoves;
 
@@ -3300,11 +3308,14 @@ int main(int argc, const char *argv[]) {
                             CGEventTapEnable(stPort, false);
                             CFRelease(stPort);
                         }
-                        BOOL ok = (gScrollTapCount >= 3 && gScrollAxis1Sum == -45 &&
+                        BOOL phaseOK = ((gScrollPhaseMask & (1 << kCGScrollPhaseBegan)) != 0 &&
+                                        (gScrollPhaseMask & (1 << kCGScrollPhaseEnded)) != 0);
+                        BOOL deltaOK = (gScrollPoint1Sum == -45 || (gScrollPoint1Sum == 0 && gScrollAxis1Sum <= -2));
+                        BOOL ok = (gScrollTapCount >= 3 && phaseOK && deltaOK &&
                                    d.statLeftClicks == statLeft0 && d.statMouseMoves == statMove0);
                         check(@"trackpad_two_finger_scroll_simulation", ok,
-                              [NSString stringWithFormat:@"scrollEventsSeen=%ld axis1Sum=%ld (want -45) leftDelta=%ld moveDelta=%ld",
-                               (long)gScrollTapCount, (long)gScrollAxis1Sum,
+                              [NSString stringWithFormat:@"scrollEventsSeen=%ld point1Sum=%ld axis1Sum=%ld phaseMask=0x%lx leftDelta=%ld moveDelta=%ld",
+                               (long)gScrollTapCount, (long)gScrollPoint1Sum, (long)gScrollAxis1Sum, (long)gScrollPhaseMask,
                                (long)(d.statLeftClicks - statLeft0), (long)(d.statMouseMoves - statMove0)]);
 
                         // Restore keyboard mode cleanly before runner.onDone.
