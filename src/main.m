@@ -207,7 +207,7 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
 #pragma mark - Keyboard View
 
 @interface KeyboardView : NSView
-@property (nonatomic, weak) AppDelegate *owner;
+@property (nonatomic, weak) id owner;
 @property (nonatomic, strong) NSMutableArray<NSArray<KKey *> *> *rows;
 @property (nonatomic, assign) KShiftMode shiftMode;
 @property (nonatomic, assign) KPageMode pageMode;
@@ -835,7 +835,7 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
 static AppDelegate *gSharedDelegate = nil;
 
 static void AXFocusObserverCallback(AXObserverRef observer, AXUIElementRef element, CFStringRef notification, void *refcon) {
-    AppDelegate *delegate = (__bridge AppDelegate *)refcon;
+    id delegate = (__bridge id)refcon;
     if (!delegate) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         // Small debounce: apps update text focus slightly after window focus.
@@ -847,7 +847,7 @@ static void AXFocusObserverCallback(AXObserverRef observer, AXUIElementRef eleme
 }
 
 static OSStatus HotKeyEventHandler(EventHandlerCallRef nextHandler, EventRef event, void *userData) {
-    AppDelegate *delegate = (__bridge AppDelegate *)userData;
+    id delegate = (__bridge id)userData;
     if (delegate) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [delegate toggleFromExternalTrigger];
@@ -857,7 +857,7 @@ static OSStatus HotKeyEventHandler(EventHandlerCallRef nextHandler, EventRef eve
 }
 
 static void TISChangedCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
-    AppDelegate *delegate = (__bridge AppDelegate *)observer;
+    id delegate = (__bridge id)observer;
     if (!delegate) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         [delegate refreshInputSourceLabels];
@@ -1591,7 +1591,7 @@ int main(int argc, const char *argv[]) {
 
         if (renderPrefix) {
             [NSApplication sharedApplication];
-            [NSApp setActivationPolicy:NSActivationPolicyAccessory];
+            [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
 
             NSScreen *screen = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
             NSRect sf = screen ? screen.frame : NSMakeRect(0, 0, 1440, 900);
@@ -1673,7 +1673,7 @@ int main(int argc, const char *argv[]) {
 
         if (selfTestLogPath) {
             NSApplication *app = [NSApplication sharedApplication];
-            [app setActivationPolicy:NSActivationPolicyRegular];
+            [app setActivationPolicy:NSApplicationActivationPolicyRegular];
             AppDelegate *d = [AppDelegate new];
             app.delegate = d;
 
@@ -1718,7 +1718,7 @@ int main(int argc, const char *argv[]) {
 
             // Now run AppDelegate normally and test live TIS + CGEvent into our own focused NSTextField.
             [app finishLaunching];
-            [d applicationDidFinishLaunching:nil];
+            [d applicationDidFinishLaunching:(NSNotification *)[NSNull null]];
 
             // Test TIS switch independently of AX focus.
             BOOL startZH = [d currentIsChineseInput];
@@ -1758,7 +1758,6 @@ int main(int argc, const char *argv[]) {
                     [app activateIgnoringOtherApps:YES];
                     [tw makeFirstResponder:tf];
 
-                    pid_t pidBeforeKeys = [NSWorkspace sharedWorkspace].frontmostApplication.processIdentifier;
 
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                         [tw makeFirstResponder:tf];
@@ -1838,7 +1837,7 @@ int main(int argc, const char *argv[]) {
         }
 
         NSApplication *app = [NSApplication sharedApplication];
-        [app setActivationPolicy:NSActivationPolicyAccessory];
+        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
         AppDelegate *delegate = [AppDelegate new];
         app.delegate = delegate;
         [app run];
