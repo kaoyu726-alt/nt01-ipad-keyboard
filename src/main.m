@@ -1884,7 +1884,66 @@ int main(int argc, const char *argv[]) {
                                             BOOL stillHidden = ![d.panel isVisible];
                                             check(@"dismiss_stays_hidden_over_poll_timer", hidImmediate && stillHidden,
                                                   [NSString stringWithFormat:@"immediateHidden=%d afterPollHidden=%d", hidImmediate, stillHidden]);
-                                            WriteLog(selfTestLogPath, log, [NSString stringWithFormat:@"SUMMARY: %ld/%ld passed", (long)passed, (long)total]);
+                                            // Phase H: anti-mistouch slide-off cancel + backspace long-press repeat with real timers.
+                                            d.modePinned = YES;
+                                            d.pageMode = KPageLetters;
+                                            d.keyView.pageMode = KPageLetters;
+                                            d.keyView.frame = NSMakeRect(0, 0, 1440, 310);
+                                            d.keyView.axTrusted = YES;
+                                            [d.keyView layoutKeys];
+
+                                            KeyboardView *kv = d.keyView;
+                                            KKey *qKey = nil, *bsKey = nil;
+                                            for (KKey *k in kv.rows[0]) {
+                                                if ([k.text isEqualToString:@"q"]) qKey = k;
+                                                if (k.kind == KKeyBackspace) bsKey = k;
+                                            }
+                                            NSPoint qCenter = NSMakePoint(NSMidX(qKey.frame), NSMidY(qKey.frame));
+                                            NSPoint bsCenter = NSMakePoint(NSMidX(bsKey.frame), NSMidY(bsKey.frame));
+                                            NSPoint outsidePoint = NSMakePoint(0.5, 0.5); // top-left outer margin outside key slop
+
+                                            // H1: press q, slide off, release -> nothing typed.
+                                            tf.stringValue = @"";
+                                            [tw makeFirstResponder:tf];
+                                            [kv pointerBeganAt:qCenter];
+                                            [kv pointerMovedTo:outsidePoint];
+                                            [kv pointerEndedAt:outsidePoint cancelled:NO];
+
+                                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                                check(@"antimistouch_slide_off_cancels_char", tf.stringValue.length == 0,
+                                                      [NSString stringWithFormat:@"field='%@' after slide-off release", tf.stringValue]);
+
+                                                // H2: press q and release on q -> types q.
+                                                [kv pointerBeganAt:qCenter];
+                                                [kv pointerEndedAt:qCenter cancelled:NO];
+
+                                                // H3: hold backspace for 0.8s -> long-press repeat deletes multiple chars.
+                                                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                                    check(@"antimistouch_tap_on_key_types_once", [tf.stringValue isEqualToString:@"q"],
+                                                          [NSString stringWithFormat:@"field='%@' after clean tap q", tf.stringValue]);
+
+                                                    tf.stringValue = @"0123456789";
+                                                    [tw makeFirstResponder:tf];
+                                                    [kv pointerBeganAt:bsCenter];
+
+                                                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                                        [kv pointerEndedAt:bsCenter cancelled:NO];
+                                                        NSUInteger lenAfterHold = tf.stringValue.length;
+                                                        BOOL repeatOK = (lenAfterHold >= 1 && lenAfterHold <= 5);
+                                                        check(@"backspace_long_press_repeat", repeatOK,
+                                                              [NSString stringWithFormat:@"after 0.8s hold from 10 chars, length=%lu (field='%@')", (unsigned long)lenAfterHold, tf.stringValue]);
+
+                                                        // H4: hold backspace then slide off -> repeat stops immediately, only 1 char removed.
+                                                        tf.stringValue = @"0123456789";
+                                                        [tw makeFirstResponder:tf];
+                                                        [kv pointerBeganAt:bsCenter];
+                                                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                                            [kv pointerMovedTo:outsidePoint];
+                                                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.65 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                                                [kv pointerEndedAt:outsidePoint cancelled:NO];
+                                                                check(@"backspace_slide_off_stops_repeat", [tf.stringValue isEqualToString:@"012345678"],
+                                                                      [NSString stringWithFormat:@"expected '012345678' after slide-off cancel, got '%@'", tf.stringValue]);
+                                                                WriteLog(selfTestLogPath, log, [NSString stringWithFormat:@"SUMMARY: %ld/%ld passed", (long)passed, (long)total]);
                                             [NSApp terminate:nil];
                                         });
                                     });
