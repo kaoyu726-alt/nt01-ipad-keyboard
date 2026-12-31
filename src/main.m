@@ -1859,8 +1859,35 @@ int main(int argc, const char *argv[]) {
                                     check(@"cgevent_extra_chars_delivered", tf.stringValue.length >= 4,
                                           [NSString stringWithFormat:@"final field='%@' (length %lu)", tf.stringValue, (unsigned long)tf.stringValue.length]);
 
-                                    WriteLog(selfTestLogPath, log, [NSString stringWithFormat:@"SUMMARY: %ld/%ld passed", (long)passed, (long)total]);
-                                    [NSApp terminate:nil];
+                                    // Phase G: end-to-end AX auto-show and dismiss suppression across real pollTimer ticks.
+                                    d.modePinned = YES;
+                                    d.userHiddenManual = NO;
+                                    [d refreshAutoVisibility];
+                                    [d dismissKeyboard];
+                                    [d selectAutoMode];
+                                    [tw makeKeyAndOrderFront:nil];
+                                    [tw makeFirstResponder:tf];
+
+                                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.55 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                        [d refreshAutoVisibility];
+                                        AXUIElementRef fEl = [d copyFocusedElement];
+                                        BOOL ed = [d isEditableElement:fEl];
+                                        NSString *fRole = fEl ? SafeCopyCFString(fEl, kAXRoleAttribute) : nil;
+                                        if (fEl) CFRelease(fEl);
+                                        check(@"auto_show_on_editable_ax_focus", [d.panel isVisible] && ed,
+                                              [NSString stringWithFormat:@"visible=%d editable=%d role=%@", [d.panel isVisible], ed, fRole]);
+
+                                        // Tap bottom-right dismiss and let the 0.30s poll timer run at least once.
+                                        [d dismissKeyboard];
+                                        BOOL hidImmediate = ![d.panel isVisible];
+                                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.65 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                            BOOL stillHidden = ![d.panel isVisible];
+                                            check(@"dismiss_stays_hidden_over_poll_timer", hidImmediate && stillHidden,
+                                                  [NSString stringWithFormat:@"immediateHidden=%d afterPollHidden=%d", hidImmediate, stillHidden]);
+                                            WriteLog(selfTestLogPath, log, [NSString stringWithFormat:@"SUMMARY: %ld/%ld passed", (long)passed, (long)total]);
+                                            [NSApp terminate:nil];
+                                        });
+                                    });
                                 });
                             });
                         });
