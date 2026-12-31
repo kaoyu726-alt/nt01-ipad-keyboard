@@ -708,11 +708,11 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
 - (void)startBackspaceRepeatForKey:(KKey *)k {
     [self stopRepeatTimers];
     __weak KeyboardView *weakSelf = self;
-    _backspaceInitialTimer = [NSTimer scheduledTimerWithTimeInterval:0.38 repeats:NO block:^(NSTimer *timer) {
+    NSTimer *initial = [NSTimer timerWithTimeInterval:0.38 repeats:NO block:^(NSTimer *timer) {
         KeyboardView *s = weakSelf;
         if (!s || s.pressedKey != k || s.hoverKey != k || s.backspaceCancelled) return;
         [s.owner fireKey:k];
-        s->_repeatTimer = [NSTimer scheduledTimerWithTimeInterval:0.065 repeats:YES block:^(NSTimer *t) {
+        NSTimer *rep = [NSTimer timerWithTimeInterval:0.065 repeats:YES block:^(NSTimer *t) {
             KeyboardView *ss = weakSelf;
             if (!ss || ss.pressedKey != k || ss.hoverKey != k || ss.backspaceCancelled) {
                 [t invalidate];
@@ -720,7 +720,11 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
             }
             [ss.owner fireKey:k];
         }];
+        s->_repeatTimer = rep;
+        [[NSRunLoop mainRunLoop] addTimer:rep forMode:NSRunLoopCommonModes];
     }];
+    _backspaceInitialTimer = initial;
+    [[NSRunLoop mainRunLoop] addTimer:initial forMode:NSRunLoopCommonModes];
 }
 
 #pragma mark - Pointer Tracking (shared by mouse & touch)
@@ -744,12 +748,13 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
         [_shiftLongPressTimer invalidate];
         _shiftLongPressFired = NO;
         __weak KeyboardView *ws = self;
-        _shiftLongPressTimer = [NSTimer scheduledTimerWithTimeInterval:0.45 repeats:NO block:^(NSTimer *t) {
+        _shiftLongPressTimer = [NSTimer timerWithTimeInterval:0.45 repeats:NO block:^(NSTimer *t) {
             KeyboardView *ss = ws;
             if (!ss || ss.pressedKey == nil || ss.pressedKey.kind != KKeyShift) return;
             ss->_shiftLongPressFired = YES;
             [ss.owner lockShiftCaps];
         }];
+        [[NSRunLoop mainRunLoop] addTimer:_shiftLongPressTimer forMode:NSRunLoopCommonModes];
     }
     if (k) {
         if (k.kind == KKeyBackspace) {
@@ -1656,6 +1661,13 @@ static NSData *RenderViewPNG(NSView *view, NSRect bounds) {
     return [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
 }
 
+static void CollapseSelectionToEnd(NSWindow *win, NSTextField *tf) {
+    [win makeFirstResponder:tf];
+    NSText *ed = (NSText *)[tf currentEditor];
+    if (!ed) ed = (NSText *)[win fieldEditor:YES forObject:tf];
+    [ed setSelectedRange:NSMakeRange(tf.stringValue.length, 0)];
+}
+
 typedef void (^KTestStep)(void (^next)(void));
 
 @interface KStepRunner : NSObject
@@ -1984,7 +1996,7 @@ int main(int argc, const char *argv[]) {
                         check(@"antimistouch_tap_on_key_types_once", [tf.stringValue isEqualToString:@"q"], [NSString stringWithFormat:@"field='%@' after clean tap q", tf.stringValue]);
 
                         tf.stringValue = @"0123456789";
-                        [tw makeFirstResponder:tf];
+                        CollapseSelectionToEnd(tw, tf);
                         [kv pointerBeganAt:bsC];
                         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                             [kv pointerEndedAt:bsC cancelled:NO];
@@ -1993,7 +2005,7 @@ int main(int argc, const char *argv[]) {
                                   [NSString stringWithFormat:@"after 0.8s hold from 10 chars, length=%lu (field='%@')", (unsigned long)l, tf.stringValue]);
 
                             tf.stringValue = @"0123456789";
-                            [tw makeFirstResponder:tf];
+                            CollapseSelectionToEnd(tw, tf);
                             [kv pointerBeganAt:bsC];
                             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                                 [kv pointerMovedTo:offP];
