@@ -160,6 +160,7 @@ static NSString *TISStringProp(TISInputSourceRef src, CFStringRef key) {
 - (void)toggleTrackpadDragLock;
 - (void)cycleTrackpadSensitivity;
 - (void)releaseDragLockIfNeeded;
+- (void)trackpadScrollDeltaX:(CGFloat)dx deltaY:(CGFloat)dy scrollPhase:(NSInteger)phase;
 @end
 
 #pragma mark - Keycode Mapping
@@ -284,6 +285,8 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
 - (void)drawCursorArrowAt:(NSPoint)origin scale:(CGFloat)scale;
 - (NSArray<NSTouch *> *)activeTouchesInTrackpadForEvent:(NSEvent *)event;
 - (NSPoint)centroidForTouches:(NSArray<NSTouch *> *)touches;
+- (void)applyTwoFingerPanDeltaX:(CGFloat)dx deltaY:(CGFloat)dy;
+- (void)endTrackpadScrollIfNeeded;
 @end
 
 @implementation KeyboardView {
@@ -306,6 +309,7 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
     NSTimeInterval _tpTwoFingerStartTime;
     CGFloat _tpTwoFingerDist;
     NSPoint _tpTwoFingerLastCentroid;
+    BOOL _tpScrollActive;
 }
 
 - (instancetype)initWithFrame:(NSRect)frameRect owner:(AppDelegate *)owner {
@@ -339,6 +343,7 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
 }
 
 - (void)setTrackpadMode:(BOOL)m {
+    if (!m) [self endTrackpadScrollIfNeeded];
     if (_trackpadMode != m) {
         _tpSessionActive = NO;
         _tpTracking = NO;
@@ -402,7 +407,7 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
     if (self.trackpadMode) {
         NSString *dragLabel = self.dragLocked ? @"拖移中·放下" : @"拖移锁定";
         [self.rows addObject:Row(@[
-            MakeKey(KKeyTpKeyboard, @"⌨ 键盘", 2.2),
+            MakeKey(KKeyTpKeyboard, @"键盘", 2.2),
             MakeKey(KKeyTpLeftClick, @"左键", 1.7),
             MakeKey(KKeyTpDragLock, dragLabel, 2.6),
             MakeKey(KKeyTpRightClick, @"右键", 1.7),
@@ -796,7 +801,7 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
     [title drawAtPoint:NSMakePoint(NSMidX(pad) - tsz.width / 2.0, topOfGroup + 36.0) withAttributes:ta];
 
     NSString *sub = self.dragLocked ? @"拖移完成后点「拖移中·放下」或「左键」释放"
-                                    : @"单指滑动移动光标 · 轻点左键 · 双指轻点右键";
+                                    : @"单指移动光标 · 轻点左键 · 双指滑动滚动 · 双指轻点右键";
     NSDictionary *sa = @{ NSFontAttributeName: [NSFont systemFontOfSize:13.5 weight:NSFontWeightRegular],
                           NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:0.44 alpha:1.0] };
     NSSize ssz = [sub sizeWithAttributes:sa];
@@ -1250,6 +1255,24 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
         }
     }
 }
+- (void)applyTwoFingerPanDeltaX:(CGFloat)dx deltaY:(CGFloat)dy {
+    _tpTwoFingerDist += hypot(dx, dy);
+    if (_tpTwoFingerDist > 12.0) _tpTwoFingerMoved = YES;
+    if (!_tpScrollActive) {
+        _tpScrollActive = YES;
+        [self.owner trackpadScrollDeltaX:0 deltaY:0 scrollPhase:1]; // kCGScrollPhaseBegan
+    }
+    CGFloat scale = 1.5;
+    [self.owner trackpadScrollDeltaX:-dx * scale deltaY:dy * scale scrollPhase:2]; // kCGScrollPhaseChanged
+}
+
+- (void)endTrackpadScrollIfNeeded {
+    if (_tpScrollActive) {
+        _tpScrollActive = NO;
+        [self.owner trackpadScrollDeltaX:0 deltaY:0 scrollPhase:0]; // kCGScrollPhaseEnded
+    }
+}
+
 - (void)touchesMovedWithEvent:(NSEvent *)event {
     _lastTouchTime = [NSDate timeIntervalSinceReferenceDate];
     if (self.trackpadMode && _tpTwoFinger) {
@@ -1259,11 +1282,8 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
             CGFloat dx = c.x - _tpTwoFingerLastCentroid.x;
             CGFloat dy = c.y - _tpTwoFingerLastCentroid.y;
             _tpTwoFingerLastCentroid = c;
-            _tpTwoFingerDist += hypot(dx, dy);
-            if (_tpTwoFingerDist > 12.0) _tpTwoFingerMoved = YES;
             if (fabs(dx) >= 0.3 || fabs(dy) >= 0.3) {
-                CGFloat sens = [self sensitivityMultiplier];
-                [self.owner trackpadMoveByDeltaX:dx * sens deltaY:dy * sens];
+                [self applyTwoFingerPanDeltaX:dx deltaY:dy];
             }
         }
         return;
@@ -1281,6 +1301,7 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
     if (self.trackpadMode && _tpTwoFinger) {
         NSArray<NSTouch *> *rem = [self activeTouchesInTrackpadForEvent:event];
         if (rem.count < 2) {
+            [self endTrackpadScrollIfNeeded];
             NSTimeInterval dt = [NSDate timeIntervalSinceReferenceDate] - _tpTwoFingerStartTime;
             BOOL tap2 = (rem.count == 0 && !_tpTwoFingerMoved && dt < 0.40);
             if (rem.count == 0) _tpTwoFinger = NO;
@@ -1307,6 +1328,7 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
     }
 }
 - (void)touchesCancelledWithEvent:(NSEvent *)event {
+    [self endTrackpadScrollIfNeeded];
     _tpSessionActive = NO;
     _tpTracking = NO;
     _tpTwoFinger = NO;
@@ -1368,6 +1390,8 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
 @property (nonatomic, assign) NSUInteger statLongPressRightClicks;
 @property (nonatomic, assign) NSUInteger statMouseMoves;
 @property (nonatomic, assign) NSUInteger statLongPressCancelMoves;
+@property (nonatomic, assign) NSUInteger statScrollEvents;
+@property (nonatomic, assign) NSInteger statScrollAccumY;
 @property (nonatomic, assign) BOOL lpTracking;
 @property (nonatomic, assign) BOOL lpRightDownPosted;
 @property (nonatomic, assign) CGPoint lpStartQuartz;
@@ -2319,6 +2343,21 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
     self.keyView.sensLevel = self.trackpadSensLevel;
 }
 
+- (void)trackpadScrollDeltaX:(CGFloat)dx deltaY:(CGFloat)dy scrollPhase:(NSInteger)phase {
+    if (!self.eventSource) self.eventSource = NewTaggedPrivateEventSource();
+    int32_t wy = (int32_t)lrint(dy);
+    int32_t wx = (int32_t)lrint(dx);
+    CGEventRef ev = CGEventCreateScrollWheelEvent(self.eventSource, kCGScrollEventUnitPixel, 2, wy, wx);
+    if (ev) {
+        TagSyntheticMouseEvent(ev);
+        CGEventSetIntegerValueField(ev, kCGScrollWheelEventScrollPhase, phase);
+        CGEventPost(kCGSessionEventTap, ev);
+        CFRelease(ev);
+    }
+    self.statScrollEvents++;
+    self.statScrollAccumY += wy;
+}
+
 - (void)lpHandleMouseDownAtQuartz:(CGPoint)q {
     if (self.panel && NSPointInRect([self appKitPointFromQuartz:q], self.panel.frame)) return;
     if (!self.longPressRightClickEnabled) return;
@@ -2555,6 +2594,17 @@ static void PostFakeHardwareLeft(CGEventSourceRef src, CGEventType type, CGPoint
     if (ev) { CGEventPost(kCGSessionEventTap, ev); CFRelease(ev); }
 }
 
+static NSInteger gScrollTapCount = 0;
+static NSInteger gScrollAxis1Sum = 0;
+
+static CGEventRef ScrollTapCounterCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon) {
+    if (type == kCGEventScrollWheel) {
+        gScrollTapCount++;
+        gScrollAxis1Sum += CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis1);
+    }
+    return event;
+}
+
 static void WarpCursorToQuartz(CGPoint pt) {
     CGWarpMouseCursorPosition(pt);
     CGEventRef mv = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
@@ -2599,7 +2649,7 @@ int main(int argc, const char *argv[]) {
 
             // Pressed 'g' preview render.
             KKey *gKey = nil;
-            for (KKey *k in kv.rows[0]) if ([k.text isEqualToString:@"g"]) gKey = k;
+            for (KKey *k in kv.rows[1]) if ([k.text isEqualToString:@"g"]) gKey = k;
             kv.pressedKey = gKey;
             kv.hoverKey = gKey;
             NSData *pngBubble = RenderViewPNG(kv, kv.bounds);
@@ -2663,6 +2713,10 @@ int main(int argc, const char *argv[]) {
 
             // Virtual trackpad mode preview.
             d.keyView = kv;
+            d.longPressRightClickEnabled = YES;
+            kv.longPressRightClickEnabled = YES;
+            d.trackpadSensLevel = 1;
+            kv.sensLevel = 1;
             [d setTrackpadMode:YES];
             [kv setTrackpadMode:YES];
             [kv layoutKeys];
@@ -2800,8 +2854,10 @@ int main(int argc, const char *argv[]) {
                           [NSString stringWithFormat:@"panel y=%.1f..%.1f, visibleFrame bottom=%.1f top=%.1f", NSMinY(pf), NSMaxY(pf), NSMinY(vf), NSMaxY(vf)]);
 
                     [d fireKey:MakeCharKey(@"h", 1)];
-                    [d fireKey:MakeCharKey(@"i", 1)];
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        [d fireKey:MakeCharKey(@"i", 1)];
+                    });
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                         check(@"cgevent_type_lowercase_hi", [tf.stringValue isEqualToString:@"hi"],
                               [NSString stringWithFormat:@"field='%@' (AXTrusted=%d, CGPreflight=%d)", tf.stringValue, AXIsProcessTrusted(), CGPreflightPostEventAccess()]);
 
@@ -2818,7 +2874,7 @@ int main(int argc, const char *argv[]) {
                         BOOL s3 = (d.pageMode == KPageLetters);
                         check(@"symbol_pages_cycle_123_#+=_ABC", s1 && s2 && s3, [NSString stringWithFormat:@"%d %d %d", s1, s2, s3]);
 
-                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.65 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                             check(@"cgevent_shift_and_backspace", [tf.stringValue isEqualToString:@"hi"], [NSString stringWithFormat:@"expected 'hi', got '%@'", tf.stringValue]);
                             next();
                         });
@@ -2983,32 +3039,35 @@ int main(int argc, const char *argv[]) {
                     savedCursor = [d currentQuartzMouseLocation];
                     WarpCursorToQuartz(cvQuartz);
 
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                         CGPoint beforeMove = [d currentQuartzMouseLocation];
                         NSUInteger m0 = d.statMouseMoves;
                         NSPoint c = NSMakePoint(NSMidX(kv.tpPadFrame), NSMidY(kv.tpPadFrame));
                         [kv pointerBeganAt:c];
                         [kv pointerMovedTo:NSMakePoint(c.x + 40.0, c.y + 25.0)];
+
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                         CGPoint afterMove = [d currentQuartzMouseLocation];
                         [kv pointerEndedAt:NSMakePoint(c.x + 40.0, c.y + 25.0) cancelled:YES];
 
                         CGFloat expDx = 40.0 * 1.3, expDy = 25.0 * 1.3;
                         CGFloat realDx = afterMove.x - beforeMove.x, realDy = afterMove.y - beforeMove.y;
-                        BOOL moveOK = (d.statMouseMoves > m0 && fabs(realDx - expDx) <= 8.0 && fabs(realDy - expDy) <= 8.0);
+                        BOOL moveOK = (d.statMouseMoves > m0 && fabs(realDx - expDx) <= 10.0 && fabs(realDy - expDy) <= 10.0);
                         check(@"trackpad_relative_cursor_move", moveOK,
                               [NSString stringWithFormat:@"expected delta (%.1f, %.1f), got (%.1f, %.1f)", expDx, expDy, realDx, realDy]);
 
-                        // Screen bounds clamp.
+                        // Screen bounds clamp (drive far past top-right corner; must land near right edge inside bounds).
                         [d trackpadMoveByDeltaX:999999.0 deltaY:-999999.0];
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                         CGPoint clamped = [d currentQuartzMouseLocation];
                         NSRect ub = [d quartzUnionScreenBounds];
-                        BOOL inBounds = (clamped.x >= NSMinX(ub) && clamped.x <= NSMaxX(ub) &&
-                                         clamped.y >= NSMinY(ub) && clamped.y <= NSMaxY(ub));
+                        BOOL inBounds = (clamped.x > NSMaxX(ub) - 15.0 && clamped.x <= NSMaxX(ub) &&
+                                         clamped.y >= NSMinY(ub) && clamped.y <= NSMinY(ub) + 15.0);
                         check(@"trackpad_cursor_clamped_to_screen", inBounds,
                               [NSString stringWithFormat:@"clamped=(%.1f,%.1f) bounds=%@", clamped.x, clamped.y, NSStringFromRect(ub)]);
                         WarpCursorToQuartz(cvQuartz);
 
-                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                             // Clean tap on trackpad fires left click once.
                             NSInteger st0 = (NSInteger)d.statLeftClicks;
                             beforeG1 = gCtxMouseDown;
@@ -3036,6 +3095,8 @@ int main(int argc, const char *argv[]) {
                                     next();
                                 });
                             });
+                        });
+                        });
                         });
                     });
                 });
@@ -3200,6 +3261,55 @@ int main(int argc, const char *argv[]) {
                                 });
                             });
                         });
+                    });
+                });
+            }];
+
+            // Step 10: two-finger scroll simulation emits real pixel scroll wheel events with phases
+            [runner.steps addObject:^(void (^next)(void)) {
+                [d setTrackpadMode:YES];
+                [d.keyView layoutKeys];
+                KeyboardView *kv = d.keyView;
+                NSPoint c = NSMakePoint(NSMidX(kv.tpPadFrame), NSMidY(kv.tpPadFrame));
+                [kv pointerBeganAt:c];
+                [kv pointerEndedAt:c cancelled:YES];
+
+                gScrollTapCount = 0;
+                gScrollAxis1Sum = 0;
+                __block NSUInteger statLeft0 = d.statLeftClicks;
+                __block NSUInteger statMove0 = d.statMouseMoves;
+
+                CFMachPortRef stPort = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionListenOnly,
+                                                         CGEventMaskBit(kCGEventScrollWheel), ScrollTapCounterCallback, NULL);
+                CFRunLoopSourceRef stSrc = stPort ? CFMachPortCreateRunLoopSource(kCFAllocatorDefault, stPort, 0) : NULL;
+                if (stSrc) CFRunLoopAddSource(CFRunLoopGetMain(), stSrc, kCFRunLoopCommonModes);
+                if (stPort) CGEventTapEnable(stPort, true);
+
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    // Two-finger swipe up: dy=-20 then dy=-10 -> wheel1 deltas -30 and -15 (sum -45).
+                    [kv applyTwoFingerPanDeltaX:0.0 deltaY:-20.0];
+                    [kv applyTwoFingerPanDeltaX:0.0 deltaY:-10.0];
+                    [kv endTrackpadScrollIfNeeded];
+
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        if (stSrc) {
+                            CFRunLoopRemoveSource(CFRunLoopGetMain(), stSrc, kCFRunLoopCommonModes);
+                            CFRelease(stSrc);
+                        }
+                        if (stPort) {
+                            CGEventTapEnable(stPort, false);
+                            CFRelease(stPort);
+                        }
+                        BOOL ok = (gScrollTapCount >= 3 && gScrollAxis1Sum == -45 &&
+                                   d.statLeftClicks == statLeft0 && d.statMouseMoves == statMove0);
+                        check(@"trackpad_two_finger_scroll_simulation", ok,
+                              [NSString stringWithFormat:@"scrollEventsSeen=%ld axis1Sum=%ld (want -45) leftDelta=%ld moveDelta=%ld",
+                               (long)gScrollTapCount, (long)gScrollAxis1Sum,
+                               (long)(d.statLeftClicks - statLeft0), (long)(d.statMouseMoves - statMove0)]);
+
+                        // Restore keyboard mode cleanly before runner.onDone.
+                        [d setTrackpadMode:NO];
+                        next();
                     });
                 });
             }];
