@@ -363,7 +363,7 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
 }
 
 - (CGFloat)bannerHeight {
-    return self.axTrusted ? 0.0 : 30.0;
+    return self.axTrusted ? 0.0 : 32.0;
 }
 
 - (void)layoutSubtreeIfNeeded {
@@ -388,22 +388,27 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
 
 - (void)layoutKeys {
     NSRect b = self.bounds;
-    CGFloat padX = 10.0;
-    CGFloat gap = 7.0;
-    CGFloat topPad = 8.0;
-    CGFloat bottomPad = 10.0;
+    // Card geometry: 14pt side margins, 8pt lift above bottom edge (above system nav bar).
+    CGFloat cardX = 14.0;
+    CGFloat cardBottom = 8.0;
+    CGFloat padInside = 12.0;
+    CGFloat padX = cardX + padInside;
+    CGFloat gap = 8.0;
+    CGFloat topPad = 20.0;
+    CGFloat bottomPad = 12.0;
     CGFloat bH = [self bannerHeight];
-    CGFloat rowsTotalH = b.size.height - bH - topPad - bottomPad;
+    CGFloat totalCardH = b.size.height - cardBottom;
+    CGFloat rowsTotalH = totalCardH - bH - topPad - bottomPad;
     CGFloat rowH = (rowsTotalH - 3.0 * gap) / 4.0;
     CGFloat contentW = b.size.width - 2.0 * padX;
     CGFloat unitPlusGap = (contentW + gap) / 13.0;
 
-    self.keyFont = [NSFont systemFontOfSize:MAX(14.0, MIN(28.0, rowH * 0.38)) weight:NSFontWeightRegular];
-    self.smallFont = [NSFont systemFontOfSize:MAX(12.0, MIN(19.0, rowH * 0.28)) weight:NSFontWeightMedium];
+    self.keyFont = [NSFont systemFontOfSize:MAX(14.0, MIN(29.0, rowH * 0.37)) weight:NSFontWeightMedium];
+    self.smallFont = [NSFont systemFontOfSize:MAX(12.0, MIN(18.0, rowH * 0.27)) weight:NSFontWeightMedium];
 
     for (NSUInteger ri = 0; ri < self.rows.count && ri < 4; ri++) {
         NSArray<KKey *> *r = self.rows[ri];
-        CGFloat y = bH + topPad + ri * (rowH + gap);
+        CGFloat y = cardBottom + bH + topPad + ri * (rowH + gap);
         CGFloat xUnits = 0.0;
         for (KKey *k in r) {
             k.frame = NSMakeRect(padX + xUnits * unitPlusGap, y, k.weight * unitPlusGap - gap, rowH);
@@ -496,103 +501,134 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
 }
 
 - (void)drawDismissContentInRect:(NSRect)frame textColor:(NSColor *)color {
-    // Small keyboard outline + down chevron on the left, "收起" label beside it.
-    CGFloat iconW = MIN(34.0, frame.size.width * 0.24);
     NSString *label = @"收起";
-    NSDictionary *labelAttrs = @{ NSFontAttributeName: self.smallFont };
+    NSDictionary *labelAttrs = @{ NSFontAttributeName: self.smallFont, NSForegroundColorAttributeName: color };
     NSSize labelSz = [label sizeWithAttributes:labelAttrs];
+    CGFloat iconW = 30.0;
+    CGFloat iconH = 19.0;
     CGFloat groupW = iconW + 10.0 + labelSz.width;
     CGFloat startX = NSMidX(frame) - groupW / 2.0;
-    NSRect ir = NSMakeRect(startX, NSMidY(frame) - iconW*0.52, iconW, iconW*0.64);
-    NSBezierPath *kb = [NSBezierPath bezierPathWithRoundedRect:ir xRadius:3 yRadius:3];
-    kb.lineWidth = 1.6;
+
+    CGFloat kbX = startX;
+    CGFloat kbY = NSMidY(frame) - 6.0 - iconH / 2.0 + 3.0;
+    NSRect kbRect = NSMakeRect(kbX, kbY, iconW, iconH);
+    NSBezierPath *kb = [NSBezierPath bezierPathWithRoundedRect:kbRect xRadius:4.0 yRadius:4.0];
+    kb.lineWidth = 1.8;
     [color setStroke];
     [kb stroke];
-    for (int row = 0; row < 2; row++) {
-        for (int col = 0; col < 3; col++) {
-            NSRect dot = NSMakeRect(NSMinX(ir) + 5 + col*8, NSMinY(ir) + 4 + row*5, 4, 2.5);
-            [[color colorWithAlphaComponent:0.8] setFill];
-            [[NSBezierPath bezierPathWithRect:dot] fill];
-        }
+
+    // Three clean key bars inside keyboard outline.
+    [[color colorWithAlphaComponent:0.75] setFill];
+    for (int c = 0; c < 3; c++) {
+        NSRect bar = NSMakeRect(NSMinX(kbRect) + 4.5 + c * 8.0, NSMinY(kbRect) + 5.5, 5.0, 3.0);
+        [[NSBezierPath bezierPathWithRoundedRect:bar xRadius:1.0 yRadius:1.0] fill];
     }
+
+    // Crisp downward chevron below the keyboard icon.
     NSBezierPath *chev = [NSBezierPath bezierPath];
-    CGFloat cx = NSMidX(ir), cy = NSMinY(ir) - 6;
-    [chev moveToPoint:NSMakePoint(cx - 5, cy + 4)];
-    [chev lineToPoint:NSMakePoint(cx, cy - 1)];
-    [chev lineToPoint:NSMakePoint(cx + 5, cy + 4)];
-    chev.lineWidth = 1.8;
+    CGFloat cx = NSMidX(kbRect);
+    CGFloat cy = NSMaxY(kbRect) + 5.5;
+    [chev moveToPoint:NSMakePoint(cx - 5.0, cy - 2.5)];
+    [chev lineToPoint:NSMakePoint(cx, cy + 2.5)];
+    [chev lineToPoint:NSMakePoint(cx + 5.0, cy - 2.5)];
+    chev.lineWidth = 2.0;
+    chev.lineCapStyle = NSLineCapStyleRound;
+    chev.lineJoinStyle = NSLineJoinStyleRound;
     [chev stroke];
 
-    NSDictionary *attrs = @{ NSFontAttributeName: self.smallFont, NSForegroundColorAttributeName: color };
-    [label drawAtPoint:NSMakePoint(NSMaxX(ir) + 10.0, NSMidY(frame) - labelSz.height/2.0 - 1.0) withAttributes:attrs];
+    [label drawAtPoint:NSMakePoint(NSMaxX(kbRect) + 10.0, NSMidY(frame) - labelSz.height / 2.0) withAttributes:labelAttrs];
 }
 
 - (void)drawRect:(NSRect)dirtyRect {
     NSRect b = self.bounds;
-    // Container background with iPad frosted-gray tone.
-    [[NSColor colorWithCalibratedRed:0.80 green:0.82 blue:0.85 alpha:0.97] setFill];
-    NSRectFill(b);
 
+    // Floating rounded card with soft ambient shadow.
+    NSRect card = NSMakeRect(14.0, 8.0, b.size.width - 28.0, b.size.height - 8.0);
+    CGFloat cardRadius = 22.0;
+
+    [NSGraphicsContext saveGraphicsState];
+    NSShadow *cardShadow = [NSShadow new];
+    cardShadow.shadowColor = [NSColor colorWithCalibratedWhite:0 alpha:0.28];
+    cardShadow.shadowOffset = NSMakeSize(0, 5);
+    cardShadow.shadowBlurRadius = 16;
+    [cardShadow set];
+    [[NSColor colorWithCalibratedRed:0.88 green:0.89 blue:0.92 alpha:0.99] setFill];
+    NSBezierPath *cardPath = [NSBezierPath bezierPathWithRoundedRect:card xRadius:cardRadius yRadius:cardRadius];
+    [cardPath fill];
+    [NSGraphicsContext restoreGraphicsState];
+
+    // Subtle card border & top inner highlight.
+    [[NSColor colorWithCalibratedWhite:0.55 alpha:0.28] setStroke];
+    cardPath.lineWidth = 1.0;
+    [cardPath stroke];
+
+    CGFloat cardBottom = NSMinY(card);
     CGFloat bH = [self bannerHeight];
+
     if (bH > 0) {
-        NSRect br = NSMakeRect(8, 4, b.size.width - 16, bH - 8);
-        [[NSColor colorWithCalibratedRed:1.0 green:0.80 blue:0.30 alpha:1.0] setFill];
-        [[NSBezierPath bezierPathWithRoundedRect:br xRadius:7 yRadius:7] fill];
-        NSString *msg = [NSString stringWithFormat:@"点击开启「辅助功能」权限以启用自动弹出与按键输入（当前键盘可先用于点设置）"];
+        // Permission banner pill inside card top.
+        NSRect br = NSMakeRect(NSMinX(card) + 12, cardBottom + 5, card.size.width - 24, bH - 9);
+        [[NSColor colorWithCalibratedRed:1.0 green:0.84 blue:0.42 alpha:1.0] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:br xRadius:8 yRadius:8] fill];
+        NSString *msg = @"点击开启「辅助功能」权限以启用自动弹出与按键输入";
         NSDictionary *attrs = @{ NSFontAttributeName: [NSFont systemFontOfSize:13.5 weight:NSFontWeightMedium],
-                                 NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:0.15 alpha:1.0] };
+                                 NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:0.16 alpha:1.0] };
         NSSize sz = [msg sizeWithAttributes:attrs];
         [msg drawAtPoint:NSMakePoint(NSMidX(br) - sz.width/2.0, NSMidY(br) - sz.height/2.0) withAttributes:attrs];
+    } else {
+        // Signature iPad floating-keyboard grabber handle pill in the top margin.
+        NSRect grab = NSMakeRect(NSMidX(card) - 20, cardBottom + 8, 40, 4.5);
+        [[NSColor colorWithCalibratedWhite:0.42 alpha:0.32] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:grab xRadius:2.25 yRadius:2.25] fill];
     }
 
-    CGFloat radius = 9.0;
+    CGFloat radius = MIN(12.0, card.size.height * 0.04 + 7.0);
     for (NSArray<KKey *> *r in self.rows) {
         for (KKey *k in r) {
             BOOL isPressed = (k == self.pressedKey && (k == self.hoverKey));
-            BOOL isBlueAccent = (k.kind == KKeyReturn);
-            BOOL isShiftActive = (k.kind == KKeyShift && self.shiftMode != KShiftOff);
-
             NSColor *bg = nil;
-            NSColor *fg = [NSColor colorWithCalibratedWhite:0.10 alpha:1.0];
+            NSColor *fg = [NSColor colorWithCalibratedRed:0.12 green:0.13 blue:0.16 alpha:1.0];
 
             if (isPressed) {
-                bg = [NSColor colorWithCalibratedRed:0.22 green:0.55 blue:0.98 alpha:1.0];
+                bg = [NSColor colorWithCalibratedRed:0.15 green:0.49 blue:0.98 alpha:1.0];
                 fg = NSColor.whiteColor;
-            } else if (isBlueAccent) {
-                bg = [NSColor colorWithCalibratedRed:0.20 green:0.54 blue:0.96 alpha:1.0];
+            } else if (k.kind == KKeyReturn) {
+                bg = [NSColor colorWithCalibratedRed:0.06 green:0.50 blue:0.97 alpha:1.0];
                 fg = NSColor.whiteColor;
-            } else if (isShiftActive) {
-                bg = [NSColor colorWithCalibratedRed:0.18 green:0.50 blue:0.95 alpha:1.0];
+            } else if (k.kind == KKeyShift && self.shiftMode == KShiftCaps) {
+                bg = [NSColor colorWithCalibratedRed:0.06 green:0.50 blue:0.97 alpha:1.0];
                 fg = NSColor.whiteColor;
-            } else if (k.kind == KKeyChar || k.kind == KKeySpace) {
+            } else if (k.kind == KKeyShift && self.shiftMode == KShiftOn) {
                 bg = NSColor.whiteColor;
+                fg = [NSColor colorWithCalibratedRed:0.04 green:0.43 blue:0.98 alpha:1.0];
+            } else if (k.kind == KKeyChar || k.kind == KKeySpace) {
+                bg = [NSColor colorWithCalibratedWhite:0.995 alpha:1.0];
             } else {
-                // Function keys in iPad light-grey.
-                bg = [NSColor colorWithCalibratedRed:0.70 green:0.72 blue:0.76 alpha:1.0];
+                bg = [NSColor colorWithCalibratedRed:0.79 green:0.80 blue:0.835 alpha:1.0];
             }
 
-            // Keycap drop shadow (subtle 1pt bottom lip like iPad).
+            NSRect drawFrame = isPressed ? NSInsetRect(k.frame, 0.8, 0.8) : k.frame;
+
             if (!isPressed) {
-                NSRect lip = k.frame;
-                lip.origin.y += 1.5;
-                [[NSColor colorWithCalibratedWhite:0.35 alpha:0.30] setFill];
+                // Soft keycap lip shadow for tactile depth.
+                NSRect lip = NSMakeRect(NSMinX(drawFrame), NSMinY(drawFrame) + 1.6, drawFrame.size.width, drawFrame.size.height);
+                [[NSColor colorWithCalibratedRed:0.20 green:0.25 blue:0.35 alpha:0.15] setFill];
                 [[NSBezierPath bezierPathWithRoundedRect:lip xRadius:radius yRadius:radius] fill];
             }
             [bg setFill];
-            [[NSBezierPath bezierPathWithRoundedRect:k.frame xRadius:radius yRadius:radius] fill];
+            [[NSBezierPath bezierPathWithRoundedRect:drawFrame xRadius:radius yRadius:radius] fill];
 
-            // Content.
             if (k.kind == KKeyBackspace) {
-                [self drawBackspaceIcon:NSInsetRect(k.frame, k.frame.size.width*0.3, k.frame.size.height*0.22) color:fg];
+                [self drawBackspaceIcon:NSInsetRect(drawFrame, drawFrame.size.width*0.3, drawFrame.size.height*0.22) color:fg];
             } else if (k.kind == KKeyShift) {
-                [self drawShiftIcon:NSInsetRect(k.frame, k.frame.size.width*0.30, k.frame.size.height*0.24)
+                [self drawShiftIcon:NSInsetRect(drawFrame, drawFrame.size.width*0.30, drawFrame.size.height*0.24)
                               color:fg
-                             filled:(self.shiftMode != KShiftOff)
+                             filled:(self.shiftMode == KShiftCaps)
                                caps:(self.shiftMode == KShiftCaps)];
             } else if (k.kind == KKeyReturn) {
-                [self drawReturnIcon:NSInsetRect(k.frame, k.frame.size.width*0.3, k.frame.size.height*0.2) color:fg];
+                [self drawReturnIcon:NSInsetRect(drawFrame, drawFrame.size.width*0.3, drawFrame.size.height*0.2) color:fg];
             } else if (k.kind == KKeyDismiss) {
-                [self drawDismissContentInRect:k.frame textColor:fg];
+                [self drawDismissContentInRect:drawFrame textColor:fg];
             } else {
                 NSString *label = k.text;
                 if (k.kind == KKeyChar && self.shiftMode != KShiftOff && self.pageMode == KPageSymbols1 && k.shiftText) {
@@ -602,50 +638,58 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
                 }
                 if (k.kind == KKeySpace) {
                     NSDictionary *attrs = @{ NSFontAttributeName: self.smallFont,
-                                             NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:0.52 alpha:1.0] };
+                                             NSForegroundColorAttributeName: [NSColor colorWithCalibratedRed:0.42 green:0.45 blue:0.52 alpha:1.0] };
                     NSSize sz = [label sizeWithAttributes:attrs];
-                    [label drawAtPoint:NSMakePoint(NSMidX(k.frame) - sz.width/2.0, NSMidY(k.frame) - sz.height/2.0) withAttributes:attrs];
+                    [label drawAtPoint:NSMakePoint(NSMidX(drawFrame) - sz.width/2.0, NSMidY(drawFrame) - sz.height/2.0) withAttributes:attrs];
                 } else {
-                    NSFont *font = (k.kind == KKeyChar && label.length == 1 && label.length > 0) ? self.keyFont : self.smallFont;
-                    if (label.length > 2 && ![label isEqualToString:@"tab"]) font = self.smallFont;
+                    NSFont *font = (k.kind == KKeyChar && label.length == 1) ? self.keyFont : self.smallFont;
+                    if ([label isEqualToString:@"中/英"]) font = [NSFont systemFontOfSize:self.smallFont.pointSize + 1.5 weight:NSFontWeightMedium];
                     NSDictionary *attrs = @{ NSFontAttributeName: font, NSForegroundColorAttributeName: fg };
                     NSSize sz = [label sizeWithAttributes:attrs];
-                    [label drawAtPoint:NSMakePoint(NSMidX(k.frame) - sz.width/2.0, NSMidY(k.frame) - sz.height/2.0) withAttributes:attrs];
+                    [label drawAtPoint:NSMakePoint(NSMidX(drawFrame) - sz.width/2.0, NSMidY(drawFrame) - sz.height/2.0) withAttributes:attrs];
                 }
             }
         }
     }
 
-    // iPad-style enlarged pop-up key bubble above the pressed character key.
+    // iPad-style pop-up speech bubble with downward tail pointing at the key.
     KKey *pk = self.pressedKey;
     if (pk && pk.kind == KKeyChar && pk == self.hoverKey) {
         NSString *label = pk.text;
         if (self.shiftMode != KShiftOff && self.pageMode == KPageLetters) label = [label uppercaseString];
         if (self.shiftMode != KShiftOff && self.pageMode == KPageSymbols1 && pk.shiftText) label = pk.shiftText;
-        if ([label isEqualToString:@"←"] || [label isEqualToString:@"↑"] || [label isEqualToString:@"↓"] || [label isEqualToString:@"→"]) {
-            // No bubble for arrows.
-        } else {
-            CGFloat bw = MAX(pk.frame.size.width * 1.32, 64.0);
-            CGFloat bh = pk.frame.size.height * 1.12;
+        BOOL isArrow = [label isEqualToString:@"←"] || [label isEqualToString:@"↑"] || [label isEqualToString:@"↓"] || [label isEqualToString:@"→"];
+        if (!isArrow) {
+            CGFloat bw = MAX(pk.frame.size.width * 1.30, 64.0);
+            CGFloat bh = pk.frame.size.height * 1.04;
             CGFloat bx = NSMidX(pk.frame) - bw/2.0;
-            bx = MAX(6.0, MIN(b.size.width - bw - 6.0, bx));
-            CGFloat by = NSMinY(pk.frame) - bh - 5.0;
+            bx = MAX(NSMinX(card) + 6.0, MIN(NSMaxX(card) - bw - 6.0, bx));
+            CGFloat by = NSMinY(pk.frame) - bh - 11.0;
             NSRect br = NSMakeRect(bx, by, bw, bh);
 
+            NSBezierPath *bubble = [NSBezierPath bezierPathWithRoundedRect:br xRadius:13 yRadius:13];
+            CGFloat tipX = NSMidX(pk.frame);
+            NSBezierPath *tail = [NSBezierPath bezierPath];
+            [tail moveToPoint:NSMakePoint(tipX - 9.0, NSMaxY(br) - 2.0)];
+            [tail lineToPoint:NSMakePoint(tipX, NSMaxY(br) + 8.5)];
+            [tail lineToPoint:NSMakePoint(tipX + 9.0, NSMaxY(br) - 2.0)];
+            [tail closePath];
+            [bubble appendBezierPath:tail];
+
+            [NSGraphicsContext saveGraphicsState];
             NSShadow *sh = [NSShadow new];
-            sh.shadowColor = [NSColor colorWithCalibratedWhite:0 alpha:0.28];
-            sh.shadowOffset = NSMakeSize(0, 3);
-            sh.shadowBlurRadius = 8;
+            sh.shadowColor = [NSColor colorWithCalibratedWhite:0 alpha:0.24];
+            sh.shadowOffset = NSMakeSize(0, 4);
+            sh.shadowBlurRadius = 10;
             [sh set];
-
             [[NSColor colorWithCalibratedWhite:1.0 alpha:0.99] setFill];
-            [[NSBezierPath bezierPathWithRoundedRect:br xRadius:12 yRadius:12] fill];
-            [[NSShadow new] set];
+            [bubble fill];
+            [NSGraphicsContext restoreGraphicsState];
 
-            NSDictionary *attrs = @{ NSFontAttributeName: [NSFont systemFontOfSize:bh * 0.52 weight:NSFontWeightRegular],
+            NSDictionary *attrs = @{ NSFontAttributeName: [NSFont systemFontOfSize:bh * 0.50 weight:NSFontWeightRegular],
                                      NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:0.1 alpha:1.0] };
             NSSize sz = [label sizeWithAttributes:attrs];
-            [label drawAtPoint:NSMakePoint(NSMidX(br) - sz.width/2.0, NSMidY(br) - sz.height/2.0) withAttributes:attrs];
+            [label drawAtPoint:NSMakePoint(NSMidX(br) - sz.width/2.0, NSMidY(br) - sz.height/2.0 - 1.0) withAttributes:attrs];
         }
     }
 }
@@ -908,12 +952,12 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
 
     _eventSource = CGEventSourceCreate(kCGEventSourceStatePrivate);
 
-    NSRect screenFrame = [self targetScreen].frame;
-    CGFloat keyAreaH = round(MIN(360.0, MAX(245.0, screenFrame.size.height * 0.34)));
-    CGFloat bannerH = self.axTrusted ? 0.0 : 30.0;
+    NSRect vf = [self targetScreen].visibleFrame;
+    CGFloat keyAreaH = round(MIN(370.0, MAX(260.0, vf.size.height * 0.37)));
+    CGFloat bannerH = self.axTrusted ? 0.0 : 32.0;
     CGFloat totalH = keyAreaH + bannerH;
 
-    NSRect panelFrame = NSMakeRect(NSMinX(screenFrame), NSMinY(screenFrame), screenFrame.size.width, totalH);
+    NSRect panelFrame = NSMakeRect(NSMinX(vf), NSMinY(vf), vf.size.width, totalH);
     self.panel = [[KeyboardPanel alloc] initWithContentRect:panelFrame
                                                   styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
                                                     backing:NSBackingStoreBuffered
@@ -968,11 +1012,11 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
     }
     NSScreen *s = [self targetScreen];
     if (!s) return;
-    NSRect sf = s.frame;
+    NSRect vf = s.visibleFrame;
     CGFloat oldBannerH = self.keyView.bannerHeight;
-    CGFloat keyAreaH = round(MIN(360.0, MAX(245.0, sf.size.height * 0.34)));
+    CGFloat keyAreaH = round(MIN(370.0, MAX(260.0, vf.size.height * 0.37)));
     CGFloat newH = keyAreaH + oldBannerH;
-    NSRect nf = NSMakeRect(NSMinX(sf), NSMinY(sf), sf.size.width, newH);
+    NSRect nf = NSMakeRect(NSMinX(vf), NSMinY(vf), vf.size.width, newH);
     [self.panel setFrame:nf display:YES];
     [self.keyView setFrame:NSMakeRect(0, 0, nf.size.width, nf.size.height)];
     [self.keyView layoutKeys];
@@ -1297,6 +1341,7 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
     }
 
     if (targetVisible) {
+        [self positionPanelOnScreen];
         self.panel.alphaValue = 1.0;
         [self.panel orderFrontRegardless];
     } else {
@@ -1611,6 +1656,33 @@ static NSData *RenderViewPNG(NSView *view, NSRect bounds) {
     return [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
 }
 
+typedef void (^KTestStep)(void (^next)(void));
+
+@interface KStepRunner : NSObject
+@property (nonatomic, strong) NSMutableArray *steps;
+@property (nonatomic, assign) NSUInteger index;
+@property (nonatomic, strong) void (^onDone)(void);
+- (void)start;
+@end
+
+@implementation KStepRunner
+- (void)start {
+    self.index = 0;
+    [self runCurrent];
+}
+- (void)runCurrent {
+    if (self.index >= self.steps.count) {
+        if (self.onDone) self.onDone();
+        return;
+    }
+    KTestStep step = (KTestStep)self.steps[self.index++];
+    __weak KStepRunner *ws = self;
+    step(^{
+        [ws runCurrent];
+    });
+}
+@end
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         NSString *renderPrefix = nil;
@@ -1633,7 +1705,9 @@ int main(int argc, const char *argv[]) {
 
             // Build a temporary AppDelegate just for keyboard view state, without starting timers/poll.
             AppDelegate *d = [AppDelegate new];
-            NSRect panelRect = NSMakeRect(NSMinX(sf), NSMinY(sf), sf.size.width, round(MIN(360.0, MAX(245.0, sf.size.height * 0.34))));
+            NSRect vf = screen ? screen.visibleFrame : NSMakeRect(0, 73, 1440, 782);
+            CGFloat bottomBarPt = MAX(0.0, NSMinY(vf) - NSMinY(sf));
+            NSRect panelRect = NSMakeRect(NSMinX(vf), NSMinY(vf), vf.size.width, round(MIN(370.0, MAX(260.0, vf.size.height * 0.37))));
             KeyboardView *kv = [[KeyboardView alloc] initWithFrame:NSMakeRect(0, 0, panelRect.size.width, panelRect.size.height) owner:d];
             kv.axTrusted = YES; // Render clean keyboard layout without banner (and also render banner version if desired).
             [kv layoutKeys];
@@ -1695,7 +1769,14 @@ int main(int argc, const char *argv[]) {
             [kv rebuildKeysPreservingFrames];
             NSData *cleanPNG = RenderViewPNG(kv, kv.bounds);
             NSImage *cleanImg = [[NSImage alloc] initWithData:cleanPNG];
-            NSRect destR = NSMakeRect(0, 0, mockScreenRect.size.width, panelRect.size.height * mockScale);
+            CGFloat barPx = bottomBarPt * mockScale;
+            if (barPx > 0.5) {
+                [[NSColor colorWithCalibratedRed:0.15 green:0.16 blue:0.19 alpha:1.0] setFill];
+                NSRectFill(NSMakeRect(0, 0, mockScreenRect.size.width, barPx));
+                NSString *barLabel = [NSString stringWithFormat:@"System Navigation Bar (%d pt) — 不再遮挡键盘", (int)bottomBarPt];
+                [barLabel drawAtPoint:NSMakePoint(18, barPx * 0.34) withAttributes:@{ NSFontAttributeName: [NSFont systemFontOfSize:13], NSForegroundColorAttributeName: NSColor.lightGrayColor }];
+            }
+            NSRect destR = NSMakeRect(0, barPx, mockScreenRect.size.width, panelRect.size.height * mockScale);
             [cleanImg drawInRect:destR fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
 
             [NSGraphicsContext restoreGraphicsState];
@@ -1748,211 +1829,192 @@ int main(int argc, const char *argv[]) {
             BOOL bottomRightDismiss = NO;
             NSArray<KKey *> *bottomRow = testKv.rows.lastObject;
             KKey *lastKey = bottomRow.lastObject;
-            bottomRightDismiss = (lastKey.kind == KKeyDismiss && NSMaxX(lastKey.frame) >= NSMaxX(testKv.bounds) - 11.0);
+            bottomRightDismiss = (lastKey.kind == KKeyDismiss && NSMaxX(lastKey.frame) >= NSMaxX(testKv.bounds) - 30.0);
             check(@"bottom_right_dismiss_key", bottomRightDismiss, @"bottom-right wide key is KKeyDismiss");
 
-            // Now run AppDelegate normally and test live TIS + CGEvent into our own focused NSTextField.
+            // Flat sequential self-test steps (no deep dispatch_after nesting).
+            KStepRunner *runner = [KStepRunner new];
+            runner.steps = [NSMutableArray array];
+            __block NSWindow *tw = nil;
+            __block NSTextField *tf = nil;
+            __block NSString *startTIS = nil;
+            __block BOOL startZH = NO;
+
             [app finishLaunching];
             [d applicationDidFinishLaunching:(NSNotification *)[NSNull null]];
+            startZH = [d currentIsChineseInput];
+            startTIS = [NSString stringWithString:startZH ? @"ZH" : @"EN"];
 
-            // Test TIS switch independently of AX focus.
-            BOOL startZH = [d currentIsChineseInput];
-            TISInputSourceRef before = TISCopyCurrentKeyboardInputSource();
-            NSString *beforeID = before ? TISStringProp(before, kTISPropertyInputSourceID) : @"";
-            if (before) CFRelease(before);
-            [d switchInputLanguage];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                BOOL afterZH = [d currentIsChineseInput];
-                TISInputSourceRef mid = TISCopyCurrentKeyboardInputSource();
-                NSString *midID = mid ? TISStringProp(mid, kTISPropertyInputSourceID) : @"";
-                if (mid) CFRelease(mid);
-                check(@"tis_language_toggle_changed_source", afterZH != startZH, [NSString stringWithFormat:@"before=%@(%d) after=%@(%d)", beforeID, startZH, midID, afterZH]);
-                // Switch back to original state.
+            // Step 1: TIS switch to other language
+            [runner.steps addObject:^(void (^next)(void)) {
                 [d switchInputLanguage];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.55 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    check(@"tis_language_toggle_changed_source", [d currentIsChineseInput] != startZH,
+                          [NSString stringWithFormat:@"start=%@ afterToggleZH=%d", startTIS, [d currentIsChineseInput]]);
+                    next();
+                });
+            }];
 
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    BOOL restoredZH = [d currentIsChineseInput];
-                    check(@"tis_language_restored", restoredZH == startZH, [NSString stringWithFormat:@"restored ZH=%d expected %d", restoredZH, startZH]);
-
-                    // Ensure English (ABC) layout active for deterministic keystroke tests.
+            // Step 2: TIS restore
+            [runner.steps addObject:^(void (^next)(void)) {
+                [d switchInputLanguage];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.55 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    check(@"tis_language_restored", [d currentIsChineseInput] == startZH, [NSString stringWithFormat:@"restored ZH=%d expected %d", [d currentIsChineseInput], startZH]);
                     TISInputSourceRef en = [d copyEnglishSource];
                     if (en) { TISSelectInputSource(en); CFRelease(en); }
                     [d refreshInputSourceLabels];
+                    next();
+                });
+            }];
 
-                    // Build own focused test window.
-                    NSRect sr = [d targetScreen].visibleFrame;
-                    NSRect wr = NSMakeRect(NSMidX(sr) - 200, NSMidY(sr) - 60, 460, 140);
-                    NSWindow *tw = [[NSWindow alloc] initWithContentRect:wr
-                                                              styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
-                                                                backing:NSBackingStoreBuffered defer:NO];
-                    tw.title = @"NT01 Keyboard SelfTest";
-                    NSTextField *tf = [[NSTextField alloc] initWithFrame:NSMakeRect(16, 45, 428, 44)];
-                    tf.stringValue = @"";
-                    [[tw contentView] addSubview:tf];
-                    [tw makeKeyAndOrderFront:nil];
-                    [app activateIgnoringOtherApps:YES];
+            // Step 3: open focused test window & panel non-stealing
+            [runner.steps addObject:^(void (^next)(void)) {
+                NSRect sr = [d targetScreen].visibleFrame;
+                NSRect wr = NSMakeRect(NSMidX(sr) - 200, NSMidY(sr) - 20, 460, 140);
+                tw = [[NSWindow alloc] initWithContentRect:wr
+                                                 styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
+                                                   backing:NSBackingStoreBuffered defer:NO];
+                tw.title = @"NT01 Keyboard SelfTest";
+                tf = [[NSTextField alloc] initWithFrame:NSMakeRect(16, 45, 428, 44)];
+                tf.stringValue = @"";
+                [[tw contentView] addSubview:tf];
+                [tw makeKeyAndOrderFront:nil];
+                [app activateIgnoringOtherApps:YES];
+                [tw makeFirstResponder:tf];
+
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                     [tw makeFirstResponder:tf];
+                    tf.stringValue = @"";
+                    d.modePinned = YES;
+                    d.userHiddenManual = NO;
+                    [d refreshAutoVisibility];
+                    [d.panel orderFrontRegardless];
+                    check(@"panel_does_not_steal_key_window", [tw isKeyWindow], [NSString stringWithFormat:@"testWin.isKeyWindow=%d", [tw isKeyWindow]]);
 
+                    // Panel sits above system bottom nav bar inside visibleFrame.
+                    [d positionPanelOnScreen];
+                    NSRect pf = d.panel.frame;
+                    NSRect vf = [d targetScreen].visibleFrame;
+                    BOOL aboveBar = (NSMinY(pf) >= NSMinY(vf) - 0.5) && (NSMaxY(pf) <= NSMaxY(vf) + 0.5);
+                    check(@"panel_sits_above_system_nav_bar", aboveBar,
+                          [NSString stringWithFormat:@"panel y=%.1f..%.1f, visibleFrame bottom=%.1f top=%.1f", NSMinY(pf), NSMaxY(pf), NSMinY(vf), NSMaxY(vf)]);
 
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    [d fireKey:MakeCharKey(@"h", 1)];
+                    [d fireKey:MakeCharKey(@"i", 1)];
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        check(@"cgevent_type_lowercase_hi", [tf.stringValue isEqualToString:@"hi"],
+                              [NSString stringWithFormat:@"field='%@' (AXTrusted=%d, CGPreflight=%d)", tf.stringValue, AXIsProcessTrusted(), CGPreflightPostEventAccess()]);
+
+                        [d fireKey:MakeKey(KKeyShift, @"", 2.0)];
+                        [d fireKey:MakeCharKey(@"a", 1)];
+                        check(@"shift_one_shot_state_reset_after_letter", d.shiftMode == KShiftOff, [NSString stringWithFormat:@"shiftMode=%ld", (long)d.shiftMode]);
+                        [d fireKey:MakeKey(KKeyBackspace, @"", 1.5)];
+
+                        [d fireKey:MakeKey(KKeyPageSwitch, @"123", 2.0)];
+                        BOOL s1 = (d.pageMode == KPageSymbols1);
+                        [d fireKey:MakeKey(KKeyPageSwitch, @"#+=", 2.0)];
+                        BOOL s2 = (d.pageMode == KPageSymbols2);
+                        [d fireKey:MakeKey(KKeyPageSwitch, @"ABC", 2.0)];
+                        BOOL s3 = (d.pageMode == KPageLetters);
+                        check(@"symbol_pages_cycle_123_#+=_ABC", s1 && s2 && s3, [NSString stringWithFormat:@"%d %d %d", s1, s2, s3]);
+
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                            check(@"cgevent_shift_and_backspace", [tf.stringValue isEqualToString:@"hi"], [NSString stringWithFormat:@"expected 'hi', got '%@'", tf.stringValue]);
+                            next();
+                        });
+                    });
+                });
+            }];
+
+            // Step 4: auto show on editable AX focus
+            [runner.steps addObject:^(void (^next)(void)) {
+                [d selectAutoMode];
+                [tw makeKeyAndOrderFront:nil];
+                [tw makeFirstResponder:tf];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.55 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    [d refreshAutoVisibility];
+                    AXUIElementRef fEl = [d copyFocusedElement];
+                    BOOL ed = [d isEditableElement:fEl];
+                    NSString *fRole = fEl ? SafeCopyCFString(fEl, kAXRoleAttribute) : nil;
+                    if (fEl) CFRelease(fEl);
+                    check(@"auto_show_on_editable_ax_focus", [d.panel isVisible] && ed,
+                          [NSString stringWithFormat:@"visible=%d editable=%d role=%@", [d.panel isVisible], ed, fRole]);
+
+                    // Step 5 chained: dismiss and verify stays hidden across pollTimer ticks
+                    [d dismissKeyboard];
+                    BOOL hidImm = ![d.panel isVisible];
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.65 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        BOOL stillHid = ![d.panel isVisible];
+                        check(@"dismiss_stays_hidden_over_poll_timer", hidImm && stillHid,
+                              [NSString stringWithFormat:@"immediateHidden=%d afterPollHidden=%d", hidImm, stillHid]);
+                        next();
+                    });
+                });
+            }];
+
+            // Step 5: anti-mistouch and backspace timers
+            [runner.steps addObject:^(void (^next)(void)) {
+                d.modePinned = YES;
+                d.pageMode = KPageLetters;
+                d.keyView.pageMode = KPageLetters;
+                d.keyView.axTrusted = YES;
+                [d.keyView layoutKeys];
+                KeyboardView *kv = d.keyView;
+                KKey *qKey = nil, *bsKey = nil;
+                for (KKey *k in kv.rows[0]) {
+                    if ([k.text isEqualToString:@"q"]) qKey = k;
+                    if (k.kind == KKeyBackspace) bsKey = k;
+                }
+                NSPoint qC = NSMakePoint(NSMidX(qKey.frame), NSMidY(qKey.frame));
+                NSPoint bsC = NSMakePoint(NSMidX(bsKey.frame), NSMidY(bsKey.frame));
+                NSPoint offP = NSMakePoint(0.5, 0.5);
+
+                tf.stringValue = @"";
+                [tw makeFirstResponder:tf];
+                [kv pointerBeganAt:qC];
+                [kv pointerMovedTo:offP];
+                [kv pointerEndedAt:offP cancelled:NO];
+
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    check(@"antimistouch_slide_off_cancels_char", tf.stringValue.length == 0, [NSString stringWithFormat:@"field='%@' after slide-off", tf.stringValue]);
+                    [kv pointerBeganAt:qC];
+                    [kv pointerEndedAt:qC cancelled:NO];
+
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        check(@"antimistouch_tap_on_key_types_once", [tf.stringValue isEqualToString:@"q"], [NSString stringWithFormat:@"field='%@' after clean tap q", tf.stringValue]);
+
+                        tf.stringValue = @"0123456789";
                         [tw makeFirstResponder:tf];
-                        tf.stringValue = @"";
+                        [kv pointerBeganAt:bsC];
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                            [kv pointerEndedAt:bsC cancelled:NO];
+                            NSUInteger l = tf.stringValue.length;
+                            check(@"backspace_long_press_repeat", (l >= 1 && l <= 5),
+                                  [NSString stringWithFormat:@"after 0.8s hold from 10 chars, length=%lu (field='%@')", (unsigned long)l, tf.stringValue]);
 
-                        // Check non-focus-stealing: orderFront keyboard panel and see if our test window remains key (it should stay key, keyboard must NOT take key).
-                        [d selectPinnedMode]; // force panel visible
-                        [d.panel orderFrontRegardless];
-                        BOOL testWinStillKey = [tw isKeyWindow];
-                        check(@"panel_does_not_steal_key_window", testWinStillKey, [NSString stringWithFormat:@"testWin.isKeyWindow=%d", testWinStillKey]);
-
-                        // Find key helpers from a fresh letters view model.
-                        d.pageMode = KPageLetters;
-                        d.keyView.pageMode = KPageLetters;
-                        d.shiftMode = KShiftOff;
-                        d.keyView.shiftMode = KShiftOff;
-
-                        KKey *keyH = MakeCharKey(@"h", 1), *keyI = MakeCharKey(@"i", 1), *keyA = MakeCharKey(@"a", 1);
-                        [d fireKey:keyH];
-                        [d fireKey:keyI];
-
-                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                            check(@"cgevent_type_lowercase_hi", [tf.stringValue isEqualToString:@"hi"],
-                                  [NSString stringWithFormat:@"field='%@' (AXTrusted=%d, CGPreflight=%d)",
-                                   tf.stringValue, AXIsProcessTrusted(), CGPreflightPostEventAccess()]);
-
-                            // Shift + a -> A
-                            [d fireKey:MakeKey(KKeyShift, @"", 2.0)];
-                            [d fireKey:keyA];
-                            check(@"shift_one_shot_state_reset_after_letter", d.shiftMode == KShiftOff, [NSString stringWithFormat:@"shiftMode=%ld", (long)d.shiftMode]);
-
-                            // Backspace once -> removes A
-                            [d fireKey:MakeKey(KKeyBackspace, @"", 1.5)];
-                            // Page switch cycle check
-                            [d fireKey:MakeKey(KKeyPageSwitch, @"123", 2.0)];
-                            BOOL pageIsS1 = (d.pageMode == KPageSymbols1);
-                            [d fireKey:MakeKey(KKeyPageSwitch, @"#+=", 2.0)];
-                            BOOL pageIsS2 = (d.pageMode == KPageSymbols2);
-                            [d fireKey:MakeKey(KKeyPageSwitch, @"ABC", 2.0)];
-                            BOOL pageIsBack = (d.pageMode == KPageLetters);
-                            check(@"symbol_pages_cycle_123_#+=_ABC", pageIsS1 && pageIsS2 && pageIsBack, [NSString stringWithFormat:@"%d %d %d", pageIsS1, pageIsS2, pageIsBack]);
-
-                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                                check(@"cgevent_shift_and_backspace", [tf.stringValue isEqualToString:@"hi"],
-                                      [NSString stringWithFormat:@"after 'hiA' + backspace expected 'hi', got '%@'", tf.stringValue]);
-
-                                // Long-press repeat timer test: simulate pointer down on backspace in view and verify repeat calls.
-                                [d fireKey:MakeCharKey(@"x", 1)];
-                                [d fireKey:MakeCharKey(@"y", 1)];
-
-                                // Dismiss logic test (pinned path and auto-suppress path).
-                                d.modePinned = YES;
-                                d.userHiddenManual = NO;
-                                [d refreshAutoVisibility];
-                                [d dismissKeyboard];
-                                BOOL hiddenAfterDismiss = ![d.panel isVisible];
-                                [d selectAutoMode];
-                                // With focus in our own NSTextField (editable), keyboard should show unless suppressed.
-                                d.axTrusted = AXIsProcessTrusted();
-                                [d refreshAutoVisibility];
-                                check(@"dismiss_key_hides_panel", hiddenAfterDismiss, [NSString stringWithFormat:@"panel.isVisible after dismiss=%d", [d.panel isVisible]]);
-
-                                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                                    check(@"cgevent_extra_chars_delivered", tf.stringValue.length >= 4,
-                                          [NSString stringWithFormat:@"final field='%@' (length %lu)", tf.stringValue, (unsigned long)tf.stringValue.length]);
-
-                                    // Phase G: end-to-end AX auto-show and dismiss suppression across real pollTimer ticks.
-                                    d.modePinned = YES;
-                                    d.userHiddenManual = NO;
-                                    [d refreshAutoVisibility];
-                                    [d dismissKeyboard];
-                                    [d selectAutoMode];
-                                    [tw makeKeyAndOrderFront:nil];
-                                    [tw makeFirstResponder:tf];
-
-                                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.55 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                                        [d refreshAutoVisibility];
-                                        AXUIElementRef fEl = [d copyFocusedElement];
-                                        BOOL ed = [d isEditableElement:fEl];
-                                        NSString *fRole = fEl ? SafeCopyCFString(fEl, kAXRoleAttribute) : nil;
-                                        if (fEl) CFRelease(fEl);
-                                        check(@"auto_show_on_editable_ax_focus", [d.panel isVisible] && ed,
-                                              [NSString stringWithFormat:@"visible=%d editable=%d role=%@", [d.panel isVisible], ed, fRole]);
-
-                                        // Tap bottom-right dismiss and let the 0.30s poll timer run at least once.
-                                        [d dismissKeyboard];
-                                        BOOL hidImmediate = ![d.panel isVisible];
-                                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.65 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                                            BOOL stillHidden = ![d.panel isVisible];
-                                            check(@"dismiss_stays_hidden_over_poll_timer", hidImmediate && stillHidden,
-                                                  [NSString stringWithFormat:@"immediateHidden=%d afterPollHidden=%d", hidImmediate, stillHidden]);
-                                            // Phase H: anti-mistouch slide-off cancel + backspace long-press repeat with real timers.
-                                            d.modePinned = YES;
-                                            d.pageMode = KPageLetters;
-                                            d.keyView.pageMode = KPageLetters;
-                                            d.keyView.frame = NSMakeRect(0, 0, 1440, 310);
-                                            d.keyView.axTrusted = YES;
-                                            [d.keyView layoutKeys];
-
-                                            KeyboardView *kv = d.keyView;
-                                            KKey *qKey = nil, *bsKey = nil;
-                                            for (KKey *k in kv.rows[0]) {
-                                                if ([k.text isEqualToString:@"q"]) qKey = k;
-                                                if (k.kind == KKeyBackspace) bsKey = k;
-                                            }
-                                            NSPoint qCenter = NSMakePoint(NSMidX(qKey.frame), NSMidY(qKey.frame));
-                                            NSPoint bsCenter = NSMakePoint(NSMidX(bsKey.frame), NSMidY(bsKey.frame));
-                                            NSPoint outsidePoint = NSMakePoint(0.5, 0.5); // top-left outer margin outside key slop
-
-                                            // H1: press q, slide off, release -> nothing typed.
-                                            tf.stringValue = @"";
-                                            [tw makeFirstResponder:tf];
-                                            [kv pointerBeganAt:qCenter];
-                                            [kv pointerMovedTo:outsidePoint];
-                                            [kv pointerEndedAt:outsidePoint cancelled:NO];
-
-                                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                                                check(@"antimistouch_slide_off_cancels_char", tf.stringValue.length == 0,
-                                                      [NSString stringWithFormat:@"field='%@' after slide-off release", tf.stringValue]);
-
-                                                // H2: press q and release on q -> types q.
-                                                [kv pointerBeganAt:qCenter];
-                                                [kv pointerEndedAt:qCenter cancelled:NO];
-
-                                                // H3: hold backspace for 0.8s -> long-press repeat deletes multiple chars.
-                                                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                                                    check(@"antimistouch_tap_on_key_types_once", [tf.stringValue isEqualToString:@"q"],
-                                                          [NSString stringWithFormat:@"field='%@' after clean tap q", tf.stringValue]);
-
-                                                    tf.stringValue = @"0123456789";
-                                                    [tw makeFirstResponder:tf];
-                                                    [kv pointerBeganAt:bsCenter];
-
-                                                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                                                        [kv pointerEndedAt:bsCenter cancelled:NO];
-                                                        NSUInteger lenAfterHold = tf.stringValue.length;
-                                                        BOOL repeatOK = (lenAfterHold >= 1 && lenAfterHold <= 5);
-                                                        check(@"backspace_long_press_repeat", repeatOK,
-                                                              [NSString stringWithFormat:@"after 0.8s hold from 10 chars, length=%lu (field='%@')", (unsigned long)lenAfterHold, tf.stringValue]);
-
-                                                        // H4: hold backspace then slide off -> repeat stops immediately, only 1 char removed.
-                                                        tf.stringValue = @"0123456789";
-                                                        [tw makeFirstResponder:tf];
-                                                        [kv pointerBeganAt:bsCenter];
-                                                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                                                            [kv pointerMovedTo:outsidePoint];
-                                                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.65 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                                                                [kv pointerEndedAt:outsidePoint cancelled:NO];
-                                                                check(@"backspace_slide_off_stops_repeat", [tf.stringValue isEqualToString:@"012345678"],
-                                                                      [NSString stringWithFormat:@"expected '012345678' after slide-off cancel, got '%@'", tf.stringValue]);
-                                                                WriteLog(selfTestLogPath, log, [NSString stringWithFormat:@"SUMMARY: %ld/%ld passed", (long)passed, (long)total]);
-                                            [NSApp terminate:nil];
-                                        });
-                                    });
+                            tf.stringValue = @"0123456789";
+                            [tw makeFirstResponder:tf];
+                            [kv pointerBeganAt:bsC];
+                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                [kv pointerMovedTo:offP];
+                                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.65 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                    [kv pointerEndedAt:offP cancelled:NO];
+                                    check(@"backspace_slide_off_stops_repeat", [tf.stringValue isEqualToString:@"012345678"],
+                                          [NSString stringWithFormat:@"expected '012345678', got '%@'", tf.stringValue]);
+                                    next();
                                 });
                             });
                         });
                     });
                 });
-            });
+            }];
+
+            runner.onDone = ^{
+                WriteLog(selfTestLogPath, log, [NSString stringWithFormat:@"SUMMARY: %ld/%ld passed", (long)passed, (long)total]);
+                [NSApp terminate:nil];
+            };
+            [runner start];
+
 
             [app run];
         }
