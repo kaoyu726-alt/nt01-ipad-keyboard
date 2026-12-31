@@ -1,0 +1,49 @@
+name: Build NT01 iPad Keyboard
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Import persistent signing certificate
+        env:
+          CODESIGN_P12_BASE64: ${{ secrets.CODESIGN_P12_BASE64 }}
+          CODESIGN_P12_PASS: ${{ secrets.CODESIGN_P12_PASS }}
+          KEYCHAIN_PASS: ${{ github.run_id }}
+        run: |
+          echo "$CODESIGN_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASS" build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p "$KEYCHAIN_PASS" build.keychain
+          security set-keychain-settings -lut 21600 build.keychain
+          security import "$RUNNER_TEMP/cert.p12" -k build.keychain -P "$CODESIGN_P12_PASS" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" build.keychain
+
+      - name: Build and codesign app
+        env:
+          CODESIGN_P12_PASS: ${{ secrets.CODESIGN_P12_PASS }}
+          KEYCHAIN_PASS: ${{ github.run_id }}
+          CERT_SHA1: "77B802E3B4220EE6CF0DCFFAA57787427D19A5C4"
+        run: |
+          bash build.sh
+          APP="build/NT01Keyboard.app"
+          codesign --force --sign "$CERT_SHA1" --keychain build.keychain --timestamp=none --identifier org.unixnu.nt01keyboard "$APP"
+          codesign --verify --deep --strict --verbose=4 "$APP"
+          codesign -d -r- "$APP" 2>&1
+          lipo -info "$APP/Contents/MacOS/NT01Keyboard"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" NT01Keyboard.zip
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NT01Keyboard-signed
+          path: NT01Keyboard.zip
+          retention-days: 14
