@@ -17,6 +17,8 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <QuartzCore/QuartzCore.h>
 
+#include "NT01PanelVisibility.h"
+
 static NSString * const kDefaultsPinnedKey = @"NT01KeyboardPinned";
 static NSString * const kDefaultsTrackpadKey = @"NT01KeyboardTrackpadMode";
 static NSString * const kDefaultsLpRightKey = @"NT01LongPressRightClick";
@@ -1423,6 +1425,7 @@ static NSArray<KKey *> *Row(NSArray<KKey *> *keys) {
 @property (nonatomic, strong) NSTimer *pollTimer;
 @property (nonatomic, strong) NSTimer *permTimer;
 @property (nonatomic, assign) BOOL modePinned;
+@property (nonatomic, assign) pid_t manualShowOwnerPid;
 @property (nonatomic, assign) BOOL userHiddenManual;
 @property (nonatomic, assign) BOOL axTrusted;
 @property (nonatomic, assign) KShiftMode shiftMode;
@@ -1708,6 +1711,7 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
 }
 
 - (void)selectAutoMode {
+    self.manualShowOwnerPid = 0;
     self.modePinned = NO;
     [[NSUserDefaults standardUserDefaults] setBool:NO forKey:kDefaultsPinnedKey];
     self.userHiddenManual = NO;
@@ -1717,6 +1721,7 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
 }
 
 - (void)selectPinnedMode {
+    self.manualShowOwnerPid = 0;
     self.modePinned = YES;
     [[NSUserDefaults standardUserDefaults] setBool:YES forKey:kDefaultsPinnedKey];
     self.userHiddenManual = NO;
@@ -2007,18 +2012,22 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
     [self refreshAutoVisibility];
 }
 
+- (pid_t)panelForegroundPid {
+    pid_t pid = [NSWorkspace sharedWorkspace].frontmostApplication.processIdentifier;
+    // Opening our status-item menu should not itself end a manual display.
+    return (pid == getpid() && self.hasObservedPid && self.observedPid != getpid()) ? self.observedPid : pid;
+}
+
 - (void)refreshAutoVisibility {
     [self ensureAXObserverOnFrontmostApp];
 
-    BOOL targetVisible = YES;
+    self.manualShowOwnerPid = nt01_panel_manual_owner(self.manualShowOwnerPid, [self panelForegroundPid]);
+    const BOOL manualShow = self.manualShowOwnerPid > 0;
     BOOL diagEditable = NO;
-    if (self.modePinned) {
+    BOOL suppressed = NO;
+    if (self.modePinned || manualShow) {
         [self clearSuppressedElement];
-        targetVisible = !self.userHiddenManual;
-    } else if (!self.axTrusted) {
-        // Before permission is granted, stay visible so user can see/use the keyboard and reach Settings.
-        targetVisible = YES;
-    } else {
+    } else if (self.axTrusted) {
         AXUIElementRef el = [self copyFocusedElement];
         BOOL editable = [self isEditableElement:el];
         if (!editable && IsSecureEventInputEnabled()) {
@@ -2028,20 +2037,13 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
             editable = YES;
         }
         diagEditable = editable;
-        if (editable) {
-            if (self.suppressedEl && el && CFEqual(self.suppressedEl, el)) {
-                targetVisible = NO; // user dismissed for this exact field; stay hidden
-            } else {
-                targetVisible = YES;
-                if (self.suppressedEl) [self clearSuppressedElement];
-            }
-        } else {
-            targetVisible = NO;
-            if (self.suppressedEl) [self clearSuppressedElement];
-        }
+        suppressed = editable && self.suppressedEl && el && CFEqual(self.suppressedEl, el);
+        if (!suppressed && self.suppressedEl) [self clearSuppressedElement];
         if (el) CFRelease(el);
     }
 
+    const BOOL targetVisible = nt01_panel_visible(self.modePinned, self.userHiddenManual,
+                                                  manualShow, self.axTrusted, diagEditable, suppressed);
     if (targetVisible) {
         [self positionPanelOnScreen];
         self.panel.alphaValue = 1.0;
@@ -2051,10 +2053,12 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
         [self.panel orderOut:nil];
     }
     [self rebuildMenu];
-    NT01VisLog(NT01FocusDiag(diagEditable, targetVisible, self.modePinned, self.axTrusted));
+    NT01VisLog([NSString stringWithFormat:@"%@ manual=%d",
+              NT01FocusDiag(diagEditable, targetVisible, self.modePinned, self.axTrusted), manualShow ? 1 : 0]);
 }
 
 - (void)dismissKeyboard {
+    self.manualShowOwnerPid = 0;
     [self releaseDragLockIfNeeded];
     if (self.modePinned) {
         self.userHiddenManual = YES;
@@ -2072,6 +2076,10 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
 
 - (void)toggleFromExternalTrigger {
     if (self.panel.isVisible) {
+        if (self.manualShowOwnerPid > 0) {
+            [self dismissKeyboard];
+            return;
+        }
         [self releaseDragLockIfNeeded];
         // Toggle hides via pinned manual hide so auto-poll doesn't immediately undo it.
         if (!self.modePinned) {
@@ -2084,8 +2092,10 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
     } else {
         self.userHiddenManual = NO;
         [self clearSuppressedElement];
-        if (self.modePinned) {
-            // Bring back as pinned temporarily; user can pick 智能 in menu.
+        if (!self.modePinned) {
+            // Explicit show is a temporary UI choice for this foreground application,
+            // independent of the focused element's role. Never alter event delivery.
+            self.manualShowOwnerPid = [self panelForegroundPid];
         }
         [self rebuildMenu];
         [self refreshAutoVisibility];
