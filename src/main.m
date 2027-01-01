@@ -169,6 +169,36 @@ static NSString *NT01FocusDiag(BOOL editable, BOOL targetVisible, BOOL pinned, B
     return line;
 }
 
+static NSString *NT01WinDiag(NSWindow *panel) {
+    if (!panel) return @"panel=nil";
+    const BOOL vis = panel.isVisible;
+    const BOOL occ = (panel.occlusionState & NSWindowOcclusionStateVisible) != 0;
+    NSArray *list = nil;
+    CFArrayRef arr = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    if (arr) list = CFBridgingRelease(arr);
+    int ourIdx = -1, coverIdx = -1, coverLayer = -1;
+    NSString *coverOwner = @"-";
+    NSScreen *scr = panel.screen ?: NSScreen.mainScreen;
+    const CGFloat screenH = scr ? scr.frame.size.height : 0;
+    const CGRect pr = panel.frame;
+    const CGPoint center = CGPointMake(NSMidX(pr), screenH - NSMidY(pr));
+    for (NSUInteger i = 0; i < list.count; i++) {
+        NSDictionary *w = list[i];
+        const int ownerPid = [w[(id)kCGWindowOwnerPID] intValue];
+        if (ownerPid == getpid() && ourIdx < 0) ourIdx = (int)i;
+        CGRect b;
+        if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(id)kCGWindowBounds], &b)) continue;
+        if (coverIdx < 0 && CGRectContainsPoint(b, center)) {
+            coverIdx = (int)i;
+            coverLayer = [w[(id)kCGWindowLayer] intValue];
+            coverOwner = w[(id)kCGWindowOwnerName] ?: @"?";
+        }
+    }
+    return [NSString stringWithFormat:@"vis=%d occ=%d ourIdx=%d cover=%@:L%d@%d lvl=%ld nwin=%lu",
+            vis ? 1 : 0, occ ? 1 : 0, ourIdx, coverOwner, coverLayer, coverIdx,
+            (long)panel.level, (unsigned long)list.count];
+}
+
 #pragma mark - Key Model
 
 @interface KKey : NSObject
@@ -2045,13 +2075,18 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
     if (targetVisible) {
         [self positionPanelOnScreen];
         self.panel.alphaValue = 1.0;
+        // Secure input contexts (Apple ID verification code / password sheets) may host the
+        // system UI at a modal-panel level above NSFloatingWindowLevel; lift the panel while
+        // secure input is active so it is not buried behind the sheet.
+        self.panel.level = IsSecureEventInputEnabled() ? NSPopUpMenuWindowLevel : (NSFloatingWindowLevel + 1);
         [self.panel orderFrontRegardless];
     } else {
         [self releaseDragLockIfNeeded];
         [self.panel orderOut:nil];
     }
     [self rebuildMenu];
-    NT01VisLog(NT01FocusDiag(diagEditable, targetVisible, self.modePinned, self.axTrusted));
+    NT01VisLog([NSString stringWithFormat:@"%@ %@",
+        NT01FocusDiag(diagEditable, targetVisible, self.modePinned, self.axTrusted), NT01WinDiag(self.panel)]);
 }
 
 - (void)dismissKeyboard {
