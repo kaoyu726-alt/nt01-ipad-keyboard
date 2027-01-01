@@ -112,6 +112,63 @@ static NSString *TISStringProp(TISInputSourceRef src, CFStringRef key) {
     return (__bridge NSString *)v;
 }
 
+// --- NT01 0.2c: secure-input / AX focus diagnostics + secure-field visibility fallback ---
+extern Boolean IsSecureEventInputEnabled(void);
+
+static void NT01VisLog(NSString *line) {
+    static NSString *sLastLine = nil;
+    if (sLastLine && [sLastLine isEqualToString:line]) return;
+    sLastLine = line;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *path = @"/Users/Shared/nt01kbd-vis.log";
+    NSDictionary *at = [fm attributesOfItemAtPath:path error:nil];
+    if (at && [at fileSize] > 262144) [fm removeItemAtPath:path error:nil];
+    NSDateFormatter *df = [[NSDateFormatter alloc] init];
+    df.dateFormat = @"MM-dd HH:mm:ss.SSS";
+    NSString *rec = [NSString stringWithFormat:@"%@ %@\n", [df stringFromDate:[NSDate date]], line];
+    if (![fm fileExistsAtPath:path]) [fm createFileAtPath:path contents:nil attributes:nil];
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (!fh) return;
+    [fh seekToEndOfFile];
+    [fh writeData:[rec dataUsingEncoding:NSUTF8StringEncoding]];
+    [fh closeFile];
+}
+
+static NSString *NT01FocusDiag(BOOL editable, BOOL targetVisible, BOOL pinned, BOOL axTrusted) {
+    NSRunningApplication *front = [NSWorkspace sharedWorkspace].frontmostApplication;
+    NSString *appName = front.localizedName ?: @"?";
+    NSString *bundle = front.bundleIdentifier ?: @"?";
+    const pid_t fpid = front ? front.processIdentifier : 0;
+    AXUIElementRef sysW = AXUIElementCreateSystemWide();
+    AXUIElementRef fe = NULL;
+    AXError eSys = kAXErrorFailure;
+    if (sysW) {
+        eSys = AXUIElementCopyAttributeValue(sysW, kAXFocusedUIElementAttribute, (CFTypeRef *)&fe);
+        CFRelease(sysW);
+    }
+    NSString *role = @"-", *subrole = @"-";
+    if (eSys == kAXErrorSuccess && fe && CFGetTypeID(fe) == AXUIElementGetTypeID()) {
+        role = SafeCopyCFString(fe, kAXRoleAttribute) ?: @"nil";
+        subrole = SafeCopyCFString(fe, kAXSubroleAttribute) ?: @"nil";
+    }
+    AXError eApp = kAXErrorFailure;
+    if (front) {
+        AXUIElementRef appEl = AXUIElementCreateApplication(fpid);
+        AXUIElementRef afe = NULL;
+        if (appEl) {
+            eApp = AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute, (CFTypeRef *)&afe);
+            if (afe) CFRelease(afe);
+            CFRelease(appEl);
+        }
+    }
+    NSString *line = [NSString stringWithFormat:
+        @"app=%@ bundle=%@ pid=%d sec=%d errSys=%d errApp=%d role=%@ sub=%@ editable=%d visible=%d pinned=%d trusted=%d",
+        appName, bundle, (int)fpid, IsSecureEventInputEnabled() ? 1 : 0, (int)eSys, (int)eApp,
+        role, subrole, editable ? 1 : 0, targetVisible ? 1 : 0, pinned ? 1 : 0, axTrusted ? 1 : 0];
+    if (fe) CFRelease(fe);
+    return line;
+}
+
 #pragma mark - Key Model
 
 @interface KKey : NSObject
@@ -1954,6 +2011,7 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
     [self ensureAXObserverOnFrontmostApp];
 
     BOOL targetVisible = YES;
+    BOOL diagEditable = NO;
     if (self.modePinned) {
         [self clearSuppressedElement];
         targetVisible = !self.userHiddenManual;
@@ -1963,6 +2021,13 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
     } else {
         AXUIElementRef el = [self copyFocusedElement];
         BOOL editable = [self isEditableElement:el];
+        if (!editable && IsSecureEventInputEnabled()) {
+            // Secure text fields (password / Apple ID verification code) can hide their AX
+            // attributes while secure event input is on; treat that state as editable so the
+            // panel shows (secure input is only enabled while such a field has focus).
+            editable = YES;
+        }
+        diagEditable = editable;
         if (editable) {
             if (self.suppressedEl && el && CFEqual(self.suppressedEl, el)) {
                 targetVisible = NO; // user dismissed for this exact field; stay hidden
@@ -1986,6 +2051,7 @@ static void TISChangedCallback(CFNotificationCenterRef center, void *observer, C
         [self.panel orderOut:nil];
     }
     [self rebuildMenu];
+    NT01VisLog(NT01FocusDiag(diagEditable, targetVisible, self.modePinned, self.axTrusted));
 }
 
 - (void)dismissKeyboard {
